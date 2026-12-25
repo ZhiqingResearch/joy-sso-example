@@ -12,7 +12,7 @@
   <body>
     <header>
       <div class="wordmark"><img src="/mark.svg" width="39" height="39" alt="" />Folio</div>
-      <div class="lab"><span class="badge">Email guest</span></div>
+      <span class="badge">Travel journal</span>
     </header>
     <main>
       <figure>
@@ -20,30 +20,17 @@
         <figcaption><span>Capri, Italy</span><small>40°33′ N &nbsp; 14°14′ E</small></figcaption>
       </figure>
       <article>
-        <section id="guest" hidden>
-          <p class="kicker">Original site</p>
-          <h1>Start a journal</h1>
-          <p>
-            Enter your email to create a guest profile or return to your journal. No password or code.
-          </p>
-          <form id="guest-form">
-            <label for="guest-email">Email address</label>
-            <input
-              type="email"
-              maxlength="254"
-              id="guest-email"
-              placeholder="traveler@example.test"
-              required
-              autocomplete="off"
-            />
-            <button class="primary" type="submit">
-              Continue as guest <span aria-hidden="true">→</span>
-            </button>
-          </form>
-          <p class="note">Use a sample email. Each visit adds one stamp.</p>
+        <section id="welcome" aria-labelledby="welcome-title">
+          <p class="kicker">Your travel journal</p>
+          <h1 id="welcome-title">Pick up where<br />you left off.</h1>
+          <p>Sign in to revisit your travels and keep your stamps together in Folio.</p>
+          <button id="sign-in" class="primary" type="button" disabled>
+            <span id="sign-in-label">Sign in</span> <span aria-hidden="true">→</span>
+          </button>
+          <p class="note" id="hint">Checking your journal…</p>
         </section>
         <section id="profile" hidden>
-          <p class="kicker" id="kind">Guest profile</p>
+          <p class="kicker" id="kind">Signed in</p>
           <h1>Your journal</h1>
           <p id="identity"></p>
           <dl>
@@ -58,9 +45,11 @@
           </dl>
           <button class="secondary" id="leave">Sign out</button>
         </section>
-        <p id="notice" role="status" aria-live="polite">Loading your journal…</p>
+        <p id="notice" role="status" aria-live="polite"></p>
       </article>
     </main>
-    <footer><span>Folio Travel Journal</span><span id="status">Sample data only</span></footer>
+    <footer>
+      <span>Folio Travel Journal</span><span>Vol. 01 &nbsp; / &nbsp; The Italian coast</span>
+    </footer>
   </body>
 </html>

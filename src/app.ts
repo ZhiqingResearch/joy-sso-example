@@ -1,6 +1,5 @@
 import 'reflect-metadata'
 import { resolve } from 'node:path'
-import { parse, serialize } from 'cookie'
 import { NestFactory } from '@nestjs/core'
 import {
   Catch,
@@ -14,9 +13,9 @@ import type { NextFunction, Response } from 'express'
 import { AppModule } from './app.module.js'
 import { Settings } from './config/settings.js'
 import { LoginError, reportFailure } from './common/diagnostics.js'
-import type { SiteRequest } from './modules/auth/auth.controller.js'
+import { SessionCookies, type SiteRequest } from './modules/auth/session-cookies.js'
 import { StoreService } from './modules/auth/store.service.js'
-import { digest, randomId } from './modules/auth/types.js'
+import { JoyClient } from './modules/joy/joy-client.js'
 
 @Catch()
 class FailureFilter implements ExceptionFilter {
@@ -41,7 +40,14 @@ export async function createApp(settings: Settings) {
   })
   const store = app.get(StoreService)
   const site = new URL(settings.origin)
-  const cookieName = 'folio_guest_' + digest(settings.origin).slice(0, 12)
+  const cookies = app.get(SessionCookies)
+  const joy = app.get(JoyClient)
+  // Start the SDK download and both credentialed and anonymous connections in parallel.
+  const loginHints = [
+    `<${settings.joy.webOrigin}/sdk/joy-sso.js>; rel=preload; as=script; fetchpriority=high`,
+    `<${settings.joy.issuer}>; rel=preconnect`,
+    `<${settings.joy.issuer}>; rel=preconnect; crossorigin=anonymous`,
+  ].join(', ')
   const policy = [
     "default-src 'self'",
     "base-uri 'none'",
@@ -50,9 +56,9 @@ export async function createApp(settings: Settings) {
     "frame-ancestors 'none'",
     "img-src 'self' data:",
     "style-src 'self' 'unsafe-inline'",
-    "script-src 'self'",
-    "frame-src 'none'",
-    "connect-src 'self'",
+    `script-src 'self' ${settings.joy.webOrigin}/sdk/joy-sso.js`,
+    'frame-src ' + settings.joy.issuer,
+    "connect-src 'self' " + settings.joy.issuer,
   ].join('; ')
   app.disable('x-powered-by')
   app.use((req: SiteRequest, res: Response, next: NextFunction) => {
@@ -62,42 +68,32 @@ export async function createApp(settings: Settings) {
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
     })
+    if (
+      req.headers.host === 'localhost:' + settings.port &&
+      req.headers.host !== site.host &&
+      req.method === 'GET' &&
+      req.originalUrl === '/'
+    )
+      return res.redirect(302, site.origin + '/')
     if (req.headers.host !== site.host) return res.sendStatus(403)
+    if (settings.secret && req.method === 'GET' && (req.path === '/' || req.path === '/index.html')) {
+      res.setHeader('Link', loginHints)
+      // Share the cached registration check with /login/joy while the browser loads the SDK.
+      void joy.verifySetup().catch(reportFailure)
+    }
     next()
   })
   app.useStaticAssets(resolve('public'))
   app.use((req: SiteRequest, res: Response, next: NextFunction) => {
     if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')
       return res.sendStatus(403)
-    const raw = parse(req.headers.cookie ?? '')[cookieName]
-    const key = raw ? digest(raw) : ''
-    const current = key ? store.readBrowser(key) : undefined
-    req.rotateBrowser = () => {
-      const id = randomId()
-      req.browserKey = digest(id)
-      if (current) store.rotateBrowser(key, req.browserKey)
-      else store.newBrowser(req.browserKey)
-      res.setHeader(
-        'Set-Cookie',
-        serialize(cookieName, id, {
-          httpOnly: true,
-          sameSite: 'lax',
-          path: '/',
-          secure: false,
-          maxAge: 365 * 86400,
-        }),
-      )
-    }
-    if (req.path === '/example/config' && req.method === 'GET' && !current) {
-      req.rotateBrowser()
-    } else {
-      if (!current) return res.sendStatus(401)
-      if (
-        req.method === 'POST' &&
-        (req.headers.origin !== settings.origin || req.headers['x-csrf-token'] !== current.csrf)
-      )
+    if (req.path.startsWith('/demo/')) return res.sendStatus(404)
+    if (req.method !== 'GET' && req.method !== 'POST') return res.sendStatus(405)
+    cookies.read(req)
+    if (req.method === 'POST') {
+      const active = store.readBrowser(req.browserKey)
+      if (!active || req.headers.origin !== site.origin || req.headers['x-csrf-token'] !== active.csrf)
         return res.sendStatus(403)
-      req.browserKey = key
     }
     next()
   })

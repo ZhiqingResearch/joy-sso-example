@@ -24,7 +24,6 @@ body {
 header,
 footer,
 .wordmark,
-.lab,
 figcaption {
   display: flex;
   align-items: center;
@@ -41,9 +40,6 @@ header {
   letter-spacing: -1.6px;
   color: var(--ink);
 }
-.lab {
-  gap: 16px;
-}
 .badge {
   font-size: 13px;
   display: flex;
@@ -57,8 +53,7 @@ header {
   background: #d57846;
   border-radius: 50%;
 }
-button,
-input {
+button {
   font: inherit;
   color: inherit;
 }
@@ -73,16 +68,9 @@ button:disabled {
   opacity: 0.65;
   cursor: wait;
 }
-button:focus-visible,
-input:focus-visible {
+button:focus-visible {
   outline: 3px solid #da884e;
   outline-offset: 3px;
-}
-#help {
-  height: 32px;
-  width: 32px;
-  border: 1px solid #a9b2aa;
-  border-radius: 50%;
 }
 main {
   display: grid;
@@ -156,22 +144,13 @@ p {
   margin: 0 0 24px;
   overflow-wrap: anywhere;
 }
-label {
-  display: block;
-  margin: 0 0 7px;
-  font-weight: 600;
-  font-size: 14px;
+#welcome h1 {
+  font-size: clamp(40px, 4.1vw, 60px);
+  line-height: 1.05;
+  margin-bottom: 20px;
 }
-input {
-  width: 100%;
-  height: 52px;
-  border-radius: 11px;
-  border: 1px solid #c9d0c9;
-  background: #fff;
-  padding: 0 16px;
-}
-input::placeholder {
-  color: #7b8380;
+#welcome .primary {
+  margin-top: 30px;
 }
 .primary,
 .secondary {
@@ -190,10 +169,10 @@ input::placeholder {
   background: var(--ink);
   color: white;
 }
-.primary:hover {
+.primary:not(:disabled):hover {
   background: #255454;
 }
-.primary span {
+.primary [aria-hidden] {
   font-size: 22px;
   font-weight: 400;
 }
@@ -202,8 +181,7 @@ input::placeholder {
   margin-top: 12px;
   font-size: 14px;
 }
-.secondary:hover,
-#help:hover {
+.secondary:hover {
   background: #e9efe9;
 }
 .note,
@@ -244,29 +222,6 @@ footer {
   color: #626d68;
   padding-top: 22px;
 }
-dialog {
-  border: 0;
-  background: var(--paper);
-  color: inherit;
-  max-width: min(92vw, 445px);
-  padding: 32px;
-  border-radius: 18px;
-}
-dialog::backdrop {
-  background: #122f3199;
-}
-dialog h2 {
-  font-size: 34px;
-}
-ol {
-  padding: 0 0 0 20px;
-}
-li {
-  margin-bottom: 10px;
-}
-dialog p {
-  font-size: 14px;
-}
 @media (max-width: 810px) {
   body {
     padding: 0 18px 22px;
@@ -281,9 +236,6 @@ dialog p {
   .wordmark img {
     height: 32px;
     width: 32px;
-  }
-  .lab {
-    gap: 9px;
   }
   .badge {
     font-size: 12px;
@@ -328,7 +280,16 @@ dialog p {
   p {
     font-size: 15px;
   }
+  #welcome h1 {
+    font-size: clamp(36px, 10vw, 46px);
+    margin-bottom: 14px;
+  }
+  #welcome .primary {
+    margin-top: 18px;
+  }
   footer {
+    flex-wrap: wrap;
+    gap: 6px 12px;
     font-size: 11px;
   }
 }

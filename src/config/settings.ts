@@ -1,17 +1,39 @@
 import { resolve } from 'node:path'
 
+function originOf(env: NodeJS.ProcessEnv, name: string) {
+  const raw = env[name] ?? ''
+  if (name === 'APP_ORIGIN' && /^https?:\/\/localhost(:\d+)?$/.test(raw)) {
+    // Keep explicit localhost ports in registered values, even for 80 and 443.
+    if (URL.canParse(raw)) return raw
+  }
+  if (!raw.startsWith('https://') || !URL.canParse(raw) || new URL(raw).origin !== raw)
+    throw Error('Expected an HTTPS origin for ' + name)
+  return raw
+}
+
 export class Settings {
   readonly port: number
   readonly origin: string
   readonly database: string
+  readonly joy: { clientId: string; issuer: string; webOrigin: string }
+  readonly callback: string
+  readonly secret: string
 
   constructor(env: NodeJS.ProcessEnv) {
-    if (env.APP_MODE && env.APP_MODE !== 'demo') throw Error('Guest demo is local only')
     this.port = Number(env.PORT ?? 3030)
     if (!Number.isInteger(this.port) || this.port < 1 || this.port > 65535) throw Error('Invalid PORT')
-    this.origin = env.APP_ORIGIN ?? 'http://localhost:' + this.port
-    if (!['http://localhost:' + this.port, 'http://127.0.0.1:' + this.port].includes(this.origin))
-      throw Error('Demo is loopback only')
     this.database = resolve('data', 'demo.sqlite')
+    this.origin = originOf(env, 'APP_ORIGIN')
+    this.joy = {
+      clientId: env.JOY_CLIENT_ID ?? '',
+      issuer: originOf(env, 'JOY_ISSUER'),
+      webOrigin: originOf(env, 'JOY_WEB_ORIGIN'),
+    }
+    if (!/^[\w-]{1,64}$/.test(this.joy.clientId)) throw Error('Invalid JOY_CLIENT_ID')
+    if (env.JOY_SCOPE !== 'openid') throw Error('JOY_SCOPE must be openid')
+    this.callback = env.JOY_REDIRECT_URI ?? ''
+    if (this.callback !== this.origin + '/auth/joy/callback') throw Error('Check JOY_REDIRECT_URI')
+    this.secret = env.JOY_CLIENT_SECRET ?? ''
+    if (this.secret !== this.secret.trim()) throw Error('Check JOY_CLIENT_SECRET')
   }
 }

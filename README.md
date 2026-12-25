@@ -1,17 +1,58 @@
-# Folio · 接入前
+# Folio · Joy SSO
 
-`main` 是原站邮箱游客登录。仅供本机使用。没有密码、验证码或第三方认证，请使用虚构邮箱。
+Folio 在旅行手账首页只提供一个 **Sign in** 按钮。Joy 官方 SDK 在本页显示登录组件。应用使用 SQLite 保存手账、印章、身份绑定和本站会话。
 
-1. 在本目录运行 `docker compose up -d --build`，打开 [Folio](http://localhost:3030)。
-2. 输入 `traveler@example.test`，点击 **Continue as guest**。首次创建游客，之后输入相同邮箱回到原账号。记下 **Local user ID** 和 **Travel stamps**。
-3. 在同一目录执行 `git switch feat/joy-sso` 和 `docker compose up -d --build`。保留命名卷，刷新页面。用同一邮箱模拟经过认证的登录，检查账号和印章是否保留。
+## 本机启动
 
-给接入方 AI 看代码时，执行 `git diff main...feat/joy-sso -- public src`。接入后的使用说明和回调示例在 `feat/joy-sso` 分支的 README 中。
+本项目使用 Node.js 24.24.0 和 pnpm 10.24.0。首次准备时，在仓库根目录执行以下 PowerShell 命令。已有 `.env` 时保留原文件。
 
-## 原站结构
+```powershell
+fnm use 24.24.0
+if (!(Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
+pnpm install --frozen-lockfile
+```
 
-- [页面](public/app.js)读取当前游客状态，提交邮箱或退出。
-- [接口](src/modules/auth/auth.controller.ts)通过本站 Cookie 和 CSRF 令牌保护写操作。
-- [用户存储](src/modules/auth/store.service.ts)保存邮箱、原用户 ID、印章和游客访问资格。关闭游客访问资格的账号无法通过旧入口进入。
+在 `.env` 填写服务端的 `JOY_CLIENT_SECRET`，保留已登记的 UAT 配置。密钥为空时仍可预览页面，点击登录会重新检查配置并提示暂不可用，后端不会发起授权或接受旧游客登录。不要把密钥写到示例文件、客户端或 Git。
 
-使用 Node 24 和 pnpm 时，运行 `pnpm install --frozen-lockfile`、`pnpm test` 和 `pnpm dev`。直接启动使用本地 `data/demo.sqlite`，Docker 使用命名卷。前后对比要用同一种启动方式。
+```powershell
+pnpm sso:check
+pnpm dev
+```
+
+自检会核对发现文档、应用启用状态、凭据、站点来源、精确回调、邮箱权限和 SDK 脚本。服务启动时预先核实登记信息，核实失败时下一次登录会重试。常规启动后修改配置需要重启服务。已在运行的实例不需要再启动第二个。
+
+在 [https://demo.test/](https://demo.test/) 打开首页。本站监听 `127.0.0.1:3030`。本机 HTTPS 代理监听 `127.0.0.3:443`，在用户目录下用 `node "$HOME\.demo-studio\folio-proxy.mjs"` 单独启动。更换机器时需自行准备域名解析、受信任的单域名证书及反向代理，保持原始 Host、Origin、查询参数、CSRF 请求头和全部 Folio Cookie，透传多条 Set-Cookie。关闭回调查询参数的访问日志。将 `demo.test` 加入系统和浏览器代理的直连列表。
+
+| 配置 | UAT 值 |
+| --- | --- |
+| 应用来源 | `https://demo.test` |
+| 回调 | `https://demo.test/auth/joy/callback` |
+| 发行方 | `https://joy-browser-api-uat.zhiqingresearch.com` |
+| SDK 来源 | `https://joy-browser-uat.zhiqingresearch.com` |
+| 授权范围 | `openid` |
+
+## 登录与数据
+
+- [前端](public/app.js) 只加载官方 `/sdk/joy-sso.js`，按 Folio 的配色、标志、标题和圆角设置 `theme`，由 SDK 决定可用渠道。首页只调用一次 `autoLogin()`，手动登录调用 `login()`。SDK 会复制 CSRF 请求头，轮换后再用新令牌替换实例。
+- [本站接口](src/modules/auth/auth.controller.ts) 使用同源 Cookie，响应不缓存。刷新或登录后通过会话接口获取用户和印章。登录发起和回调均为 JSON，主页面不跳转。
+- [认证客户端](src/modules/joy/joy-client.ts) 核对固定端点、PKCE、签名、令牌声明、UserInfo 身份和授权状态。授权状态异常时不放行。对外只返回通用错误和请求编号。
+- [用户库](src/modules/auth/store.service.ts) 继续使用 `data/demo.sqlite`。首次启动会作废旧游客会话，保留历史用户和印章。容器运行时需沿用原数据卷。不要把同一份 SQLite 数据交给多个应用实例。
+- 已绑定的身份始终复用原账号。首次绑定只接受 Joy 核实的邮箱，在主邮箱和历史邮箱中按用户去重，唯一命中且可迁移才保留原 ID 和印章。多账号、已被绑定或受保护的记录停止处理。没有返回邮箱的已验证身份可创建独立的无邮箱手账，不继承游客数据。邮箱权限未开通时停止接入。
+- 关闭登录框会取消本站未完成的流程。退出只清理本站会话，保留绑定。独立的签名 Cookie 记录退出时间和登录轮次，有效期 365 天。旧轮次不会静默拉回，主动登录仍可用。清空浏览器站点数据将移除退出标记。
+
+## 本站请求
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/example/config` | 公开配置、是否已配置密钥和当前 CSRF 值 |
+| GET | `/auth/joy/session` | 复核授权，返回 authenticated 和可选的 user |
+| GET | `/login/joy?sdk=1` | 获取授权地址，静默时附加 `&silent=1` |
+| GET | `/auth/joy/callback` | 同一浏览器核销 state 并换码，失败返回 SIGN_IN_FAILED 和 requestId |
+| POST | `/auth/joy/cancel` | 使未完成的授权失效，校验来源和 CSRF |
+| POST | `/logout` | SDK 退出，校验来源和 CSRF，成功返回 204 |
+
+## 验证
+
+`pnpm test` 构建后用内存数据库和临时密钥测试账号匹配、并发、回调校验、撤权、取消及退出。测试不会访问真实用户。运行 `pnpm lint` 检查源码。
+
+配置凭据后，使用授权的测试账号验证页内登录、刷新保持登录、退出后刷新、重新手动登录和撤权。登录已有可迁移账号时核对原用户编号和印章。浏览器限制第三方 Cookie 时，静默登录可能不可用，用户仍可手动登录。排查时只提供请求编号，不分享验证码、Cookie、回调网址、密钥或令牌。
