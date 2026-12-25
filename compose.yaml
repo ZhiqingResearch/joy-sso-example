@@ -1,0 +1,12 @@
+services:
+  app:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "127.0.0.1:${PORT:-3030}:${PORT:-3030}"
+    volumes:
+      - folio:/app/data
+volumes:
+  folio:
