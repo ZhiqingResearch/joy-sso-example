@@ -29,6 +29,7 @@ export class JoyClient {
   private registration?: Promise<string | undefined>
   private verifiedUntil = 0
   private readonly jwks
+  private keyWarmup?: Promise<void>
 
   constructor(private readonly config: Settings) {
     this.jwks = createRemoteJWKSet(new URL(this._url('jwks_uri')), { timeoutDuration: 4000 })
@@ -56,6 +57,7 @@ export class JoyClient {
         post instanceof URLSearchParams ? 'application/x-www-form-urlencoded' : 'application/json',
       )
     }
+    // Node's shared fetch dispatcher reuses connections. Keep credentials per request.
     const response = await fetch(url, {
       method: post ? 'POST' : 'GET',
       headers,
@@ -107,6 +109,12 @@ export class JoyClient {
       this.registration = this._validateClient()
         .then((reference) => {
           this.verifiedUntil = Date.now() + 300000
+          // Start only after discovery and client registration have been verified.
+          // The sign-in URL never waits for public keys. A failed warmup leaves
+          // the normal JWKS lookup and signature checks to jwtVerify.
+          if (!this.jwks.fresh && !this.jwks.reloading) {
+            this.keyWarmup = this.jwks.reload().catch(() => undefined)
+          }
           return reference
         })
         .finally(() => {
@@ -160,6 +168,9 @@ export class JoyClient {
       !joy_session.trim()
     )
       throw new LoginError('GRANT', ref)
+    // The token exchange overlaps a pending key fetch. Let it settle before
+    // verification so even an in-flight warmup failure can be retried.
+    await this.keyWarmup
     const { payload } = await jwtVerify(id_token, this.jwks, {
       algorithms: ['RS256'],
       audience: clientId,
@@ -177,7 +188,11 @@ export class JoyClient {
       (Array.isArray(payload.aud) && payload.aud.length > 1 && !payload.azp)
     )
       throw new LoginError('SIGNATURE', ref)
-    const info = await this._read(this._url('userinfo_endpoint'), 'PROFILE', undefined, access_token)
+    const [info, isActive] = await Promise.all([
+      this._read(this._url('userinfo_endpoint'), 'PROFILE', undefined, access_token),
+      this.verifyGrant(joy_session),
+    ])
+    if (!isActive) throw new LoginError('REVOKED', ref)
     if (info.data.sub !== payload.sub) throw new LoginError('PROFILE', info.ref)
     const { email, email_verified } = info.data
     if (
@@ -185,7 +200,6 @@ export class JoyClient {
       (email_verified !== true || typeof email !== 'string' || email.length > 254 || !isEmail(email))
     )
       throw new LoginError('PROFILE', info.ref)
-    if (!(await this.verifyGrant(joy_session))) throw new LoginError('REVOKED', ref)
     return {
       sub: payload.sub,
       grant: joy_session,

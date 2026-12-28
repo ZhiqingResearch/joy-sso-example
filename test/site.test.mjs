@@ -73,7 +73,10 @@ async function fixture(t, overrides = {}) {
             { status: idp.checkStatus ?? 200 },
           )
         case '/api/auth/jwks':
-          return Response.json({ keys: [{ ...jwk, kid: 'local', alg: 'RS256' }] })
+          return Response.json(
+            { keys: [{ ...jwk, kid: 'local', alg: 'RS256' }] },
+            { status: (await idp.onKeys?.()) ?? 200 },
+          )
         case '/api/auth/oauth2/token': {
           idp.tokenCalls++
           assert.equal(headers.get('content-type'), 'application/x-www-form-urlencoded')
@@ -105,6 +108,7 @@ async function fixture(t, overrides = {}) {
         }
         case '/api/auth/oauth2/userinfo':
           assert.equal(headers.get('authorization'), 'Bearer ' + idp.access)
+          await idp.onProfile?.()
           return Response.json({
             sub: idp.profileSub ?? idp.sub,
             email: idp.email,
@@ -238,7 +242,61 @@ test('home warms public SDK resources and reuses one setup check without authori
   assert.equal(db.prepare('SELECT count(*) AS n FROM pending_signins').get().n, 0)
   assert.equal((await send('/auth/joy/session')).headers.link, undefined)
   await start()
-  assert.deepEqual(idp.providerCalls, ['/.well-known/openid-configuration', '/api/auth/sso/check'])
+  assert.deepEqual(idp.providerCalls, [
+    '/.well-known/openid-configuration',
+    '/api/auth/sso/check',
+    '/api/auth/jwks',
+  ])
+})
+
+test('a pending key warmup does not block sign-in and verification retries a failure', async (t) => {
+  const { idp, start, send, visitor } = await fixture(t)
+  const warmup = Promise.withResolvers()
+  // Fail the test rather than hanging if authorization ever waits for warmup.
+  const deadline = AbortSignal.timeout(4000)
+  deadline.addEventListener('abort', () => warmup.resolve(503), { once: true })
+  let keyRequests = 0
+  idp.onKeys = () => (++keyRequests === 1 ? warmup.promise : 200)
+  const callback = await start()
+  assert.equal(keyRequests, 1)
+  assert.equal(deadline.aborted, false)
+  warmup.resolve(503)
+  assert.equal((await send(callback)).data.authenticated, true)
+  assert.equal(keyRequests, 2)
+  const other = visitor()
+  await other.config()
+  assert.equal((await other.signIn()).data.authenticated, true)
+  assert.equal(keyRequests, 2)
+  assert.equal(idp.tokenCalls, 2)
+})
+
+test('verified callbacks overlap profile and status but wait for both before any local write', async (t) => {
+  const { idp, signIn, db, session } = await fixture(t)
+  const stored = () => db.prepare('SELECT count(*) n FROM joy_identities').get().n
+  let inProfile = false
+  let overlapped = false
+  idp.onProfile = async () => {
+    inProfile = true
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(stored(), 0)
+    inProfile = false
+  }
+  idp.onCheck = () => {
+    overlapped = inProfile
+  }
+  idp.profileSub = 'different'
+  assert.equal((await signIn()).data.authenticated, false)
+  assert.equal(overlapped, true)
+  assert.equal(stored(), 0)
+  delete idp.profileSub
+  idp.onCheck = async () => {
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(stored(), 0)
+    idp.isActive = false
+  }
+  assert.equal((await signIn()).data.authenticated, false)
+  assert.equal(stored(), 0)
+  assert.equal((await session()).authenticated, false)
 })
 
 test('incomplete or changed configuration stops before issuing an authorization URL', async (t) => {
@@ -357,6 +415,8 @@ test('signature, claims and verified UserInfo must all agree before any account 
     idp.claims = invalid
     assert.equal((await signIn()).data.authenticated, false)
   }
+  assert(!idp.providerCalls.includes('/api/auth/oauth2/userinfo'))
+  assert(!idp.providerCalls.includes('/api/auth/sso/status'))
   idp.claims = {}
   idp.profileSub = 'other'
   assert.equal((await signIn()).data.authenticated, false)
