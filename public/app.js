@@ -40,7 +40,15 @@ function present(user) {
   isSignedIn = Boolean(user)
   byId('welcome').hidden = isSignedIn
   byId('profile').hidden = !isSignedIn
-  byId('identity').textContent = user ? user.email || 'Folio member' : ''
+  for (const [id, value] of [
+    ['nickname', user?.nickname],
+    ['email', user?.email],
+    ['phone-number', user?.phoneNumber],
+  ]) {
+    const field = byId(id)
+    field.textContent = user ? value || 'Not provided by Joy' : ''
+    field.classList.toggle('missing', !value)
+  }
   byId('user-id').textContent = user ? '#' + user.id : ''
   byId('stamps').textContent = user ? String(user.stamps) : ''
   notice.textContent = ''

@@ -196,14 +196,36 @@ p {
 #notice {
   color: #a1391b;
 }
-dl {
+.details {
+  margin: 24px 0 0;
+  border-top: 1px solid #d6dcd5;
+}
+.details div {
+  display: grid;
+  grid-template-columns: 5.25rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: 12px;
+  padding: 13px 0;
+  border-bottom: 1px solid #d6dcd5;
+}
+.details dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.details .missing {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 400;
+}
+.stats {
   display: flex;
   margin: 28px 0 36px;
 }
-dl div {
+.stats div {
   flex: 1;
 }
-dl div + div {
+.stats div + div {
   padding-left: 24px;
   border-left: 1px solid #d6dcd5;
 }
@@ -211,7 +233,7 @@ dt {
   font-size: 13px;
   color: var(--muted);
 }
-dd {
+.stats dd {
   margin: 3px 0 0;
   font:
     36px Georgia,
@@ -275,6 +297,14 @@ footer {
   }
   article {
     padding: 26px clamp(20px, 6vw, 40px) 32px;
+  }
+  .details div {
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+    padding: 10px 0;
+    font-size: 15px;
+  }
+  .stats {
+    margin: 20px 0 24px;
   }
 
   p {

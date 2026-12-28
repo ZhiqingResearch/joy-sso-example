@@ -3,13 +3,12 @@ import { isEmail } from 'class-validator'
 import { createRemoteJWKSet, jwtVerify } from 'jose'
 import { Settings } from '../../config/settings.js'
 import { LoginError, safeReference, type LoginIssue } from '../../common/diagnostics.js'
-import { digest, type SignIn } from '../auth/types.js'
+import { digest, type JoyProfile, type SignIn } from '../auth/types.js'
 
 type JoyDocument = Record<string, unknown>
 
-export interface VerifiedLogin {
+export interface VerifiedLogin extends JoyProfile {
   sub: string
-  email?: string
   grant: string
   loginId: string | null
   loginTime: number | null
@@ -194,16 +193,24 @@ export class JoyClient {
     ])
     if (!isActive) throw new LoginError('REVOKED', ref)
     if (info.data.sub !== payload.sub) throw new LoginError('PROFILE', info.ref)
-    const { email, email_verified } = info.data
+    const { email, email_verified, name, phone_number, phone_number_verified } = info.data
     if (
       email !== undefined &&
       (email_verified !== true || typeof email !== 'string' || email.length > 254 || !isEmail(email))
     )
       throw new LoginError('PROFILE', info.ref)
+    const nickname = typeof name === 'string' ? name.trim() : ''
+    // Phone is optional. Only display an explicitly verified OIDC phone claim.
+    const phoneNumber = typeof phone_number === 'string' ? phone_number.trim() : ''
     return {
       sub: payload.sub,
       grant: joy_session,
       email: email?.toLowerCase(),
+      nickname: nickname && nickname.length <= 128 && !nickname.includes('@') ? nickname : undefined,
+      phoneNumber:
+        phone_number_verified === true && /^\+?[0-9][0-9 ().-]{3,30}[0-9]$/.test(phoneNumber)
+          ? phoneNumber
+          : undefined,
       loginId:
         typeof joy_login_id === 'string' && /^[a-zA-Z0-9_-]{43}$/.test(joy_login_id)
           ? joy_login_id

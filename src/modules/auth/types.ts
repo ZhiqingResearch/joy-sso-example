@@ -17,6 +17,12 @@ export interface Logout {
   loginId: string | null
 }
 
+export interface JoyProfile {
+  email?: string
+  nickname?: string
+  phoneNumber?: string
+}
+
 export interface BrowserState {
   csrf: string
   version: number
@@ -26,6 +32,7 @@ export interface BrowserState {
     grant: string
     loginId: string | null
     expires: number
+    profile?: JoyProfile
   }
 }
 

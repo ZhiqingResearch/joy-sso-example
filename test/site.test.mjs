@@ -113,6 +113,9 @@ async function fixture(t, overrides = {}) {
             sub: idp.profileSub ?? idp.sub,
             email: idp.email,
             email_verified: idp.verified ?? true,
+            name: idp.name,
+            phone_number: idp.phone,
+            phone_number_verified: idp.phoneVerified,
           })
         case '/api/auth/sso/status':
           assert.deepEqual(JSON.parse(init.body), { joy_session: idp.grant })
@@ -340,8 +343,44 @@ test('verified email preserves user ID and stamps, existing session and binding 
   await logout()
   idp.email = 'different@example.test'
   await signIn()
-  assert.deepEqual(await session(), account)
+  assert.deepEqual((await session()).user, { ...account.user, email: idp.email })
+  assert.equal(db.prepare('SELECT email FROM users WHERE id=42').get().email, 'TRAVELER@EXAMPLE.TEST')
   assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+})
+
+test('only the signed-in session receives its nickname and verified phone', async (t) => {
+  const { signIn, idp, session, visitor, logout } = await fixture(t)
+  idp.fields.push('name', 'phone_number')
+  idp.name = '  星河  '
+  idp.phone = '+1 202-555-0118'
+  idp.phoneVerified = true
+  await signIn()
+  const { user } = await session()
+  assert.equal(user.nickname, '星河')
+  assert.equal(user.phoneNumber, idp.phone)
+  assert.equal(user.email, idp.email)
+  assert.deepEqual(await visitor().session(), { authenticated: false })
+  await logout()
+  assert.deepEqual(await session(), { authenticated: false })
+  idp.name = undefined
+  idp.phoneVerified = false
+  await signIn()
+  const next = await session()
+  assert.equal(next.user.id, user.id)
+  assert.equal(next.user.nickname, null)
+  assert.equal(next.user.phoneNumber, null)
+})
+
+test('optional malformed profile claims do not block login or impersonate a nickname', async (t) => {
+  const { signIn, idp, session } = await fixture(t)
+  idp.name = idp.email
+  idp.phone = { number: '12345' }
+  idp.phoneVerified = true
+  await signIn()
+  const { user } = await session()
+  assert.equal(user.nickname, null)
+  assert.equal(user.phoneNumber, null)
+  assert.equal(user.email, idp.email)
 })
 
 test('no email never claims an existing guest, concurrent devices use one mapping', async (t) => {

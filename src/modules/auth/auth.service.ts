@@ -40,8 +40,19 @@ export class AuthService {
     const isValid = auth.expires > Date.now() && (await this.joy.verifyGrant(auth.grant))
     const latest = this.store.requireBrowser(key)
     if (browser.version !== latest.version) throw new LoginError('SESSION_CHANGED')
-    if (isValid && auth.expires > Date.now())
-      return { authenticated: true, user: this.store.user(auth.userId) }
+    if (isValid && auth.expires > Date.now()) {
+      const account = this.store.user(auth.userId)
+      return {
+        authenticated: true,
+        user: {
+          ...account,
+          // Show the current verified address without changing the local account binding.
+          email: auth.profile?.email ?? account.email,
+          nickname: auth.profile?.nickname ?? null,
+          phoneNumber: auth.profile?.phoneNumber ?? null,
+        },
+      }
+    }
     delete latest.auth
     latest.version++
     this.store.saveBrowser(key, latest)
@@ -75,8 +86,10 @@ export class AuthService {
       if (attempt.silent && (!mayRestore(identity, marker) || !mayRestore(identity, browser.logout)))
         throw new LoginError('ROUND')
       const userId = this.store.matchAccount(this.config.joy.issuer, identity.sub, identity.email)
+      const { email, nickname, phoneNumber } = identity
       browser.auth = {
         userId,
+        profile: { email, nickname, phoneNumber },
         grant: identity.grant,
         loginId: identity.loginId,
         expires: Date.now() + 86400000,
