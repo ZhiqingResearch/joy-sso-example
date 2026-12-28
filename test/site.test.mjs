@@ -348,6 +348,21 @@ test('verified email preserves user ID and stamps, existing session and binding 
   assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
 })
 
+test('a silent return cannot replace an active site account with another Joy identity', async (t) => {
+  const { signIn, idp, send, session, db } = await fixture(t)
+  await signIn()
+  const account = await session()
+  assert.equal(account.authenticated, true)
+  idp.sub = 'another-identity'
+  idp.email = 'another@example.test'
+  idp.loginId = randomId()
+  const response = await send('/login/joy?sdk=1&silent=1')
+  assert.deepEqual(response.data, { authenticated: true })
+  assert.deepEqual(await session(), account)
+  assert.equal(idp.tokenCalls, 1)
+  assert.equal(db.prepare('SELECT count(*) n FROM pending_signins').get().n, 0)
+})
+
 test('only the signed-in session receives its nickname and verified phone', async (t) => {
   const { signIn, idp, session, visitor, logout } = await fixture(t)
   idp.fields.push('name', 'phone_number')

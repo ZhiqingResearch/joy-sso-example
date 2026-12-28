@@ -32,9 +32,11 @@ let sdk
 let loadedScript
 let currentCsrf
 let revision = 0
-let isManual = false
+let operation = 'idle'
 let isSignedIn = false
 let preparing
+let returnState = 'none'
+let resumeTimer
 
 function present(user) {
   isSignedIn = Boolean(user)
@@ -111,7 +113,8 @@ async function initialize() {
   // The SDK copies the CSRF headers at init. Replace the instance only after rotation.
   if (sdk && csrf === currentCsrf) return true
   sdk?.destroy()
-  sdk = api.init({
+  let client
+  client = api.init({
     clientId,
     issuer,
     webOrigin,
@@ -124,12 +127,13 @@ async function initialize() {
     requestTimeoutMs: 15000,
     loginTimeoutMs: 300000,
     onClose() {
-      if (!isSignedIn) signIn.focus({ preventScroll: true })
+      if (sdk === client && !isSignedIn) signIn.focus({ preventScroll: true })
     },
     onError(error) {
-      if (isManual && error.code !== 'cancelled') showFailure(error)
+      if (sdk === client && operation === 'manual' && error.code !== 'cancelled') showFailure(error)
     },
   })
+  sdk = client
   currentCsrf = csrf
   hint.textContent = 'Sign in securely without leaving this page.'
   return true
@@ -146,9 +150,40 @@ async function cancelSignIn() {
   }).catch(() => undefined)
 }
 
+function clearResume() {
+  clearTimeout(resumeTimer)
+  returnState = 'none'
+}
+
+function markBackground() {
+  clearResume()
+  if (!isSignedIn && operation !== 'manual' && operation !== 'logout') returnState = 'away'
+}
+
+function markForeground() {
+  // A single return can emit pageshow, visibilitychange and focus in any order.
+  if (returnState !== 'away' || document.hidden) return
+  returnState = 'pending'
+  scheduleResume()
+}
+
+function scheduleResume() {
+  if (returnState !== 'pending' || operation !== 'idle') return
+  resumeTimer = setTimeout(() => {
+    if (returnState === 'pending' && !document.hidden) void enter(true)
+  }, 200)
+}
+
 async function enter(isAutomatic) {
+  if (isSignedIn || operation === 'manual' || operation === 'logout') return
+  if (isAutomatic && operation === 'silent') return
+  const isResume = isAutomatic && returnState === 'pending'
+  const isManual = !isAutomatic
+  const shouldReplaceClient = isManual && operation === 'silent' && Boolean(sdk) && !preparing
+  clearResume()
   const run = ++revision
-  isManual = !isAutomatic
+  const isCurrent = () => run === revision && (!isAutomatic || returnState === 'none')
+  operation = isAutomatic ? 'silent' : 'manual'
   signIn.disabled = isManual
   if (isManual) {
     signIn.setAttribute('aria-busy', 'true')
@@ -156,14 +191,21 @@ async function enter(isAutomatic) {
   }
   notice.textContent = ''
   try {
-    if (!sdk && !(await prepareSdk())) return
-    if (run !== revision) return
+    // A click takes priority without waiting for a slow automatic check.
+    if (shouldReplaceClient) {
+      const previous = sdk
+      sdk = undefined
+      previous.destroy()
+    }
+    if ((!sdk || preparing || isResume) && !(await prepareSdk())) return
+    if (!isCurrent()) return
     const result = isAutomatic ? await sdk.autoLogin() : await sdk.login()
-    if (run !== revision) return
+    if (!isCurrent()) return
     if (result.authenticated === true) {
-      const user = result.user ?? (await getJson('/auth/joy/session')).user
-      if (!user || run !== revision) return
-      present(user)
+      // Another tab may have rotated the site's session while this tab was away.
+      const session = isResume || !result.user ? await getJson('/auth/joy/session') : result
+      if (!isCurrent() || session.authenticated !== true || !session.user) return
+      present(session.user)
       if (!isAutomatic) leave.focus({ preventScroll: true })
     } else if (!isAutomatic && ['cancelled', 'timeout'].includes(result.error)) {
       // A closed dialog consumes the SDK's initial preload. Only warm resources, never authorize.
@@ -175,23 +217,28 @@ async function enter(isAutomatic) {
       showFailure(result)
     }
   } catch (error) {
-    if (run === revision) {
+    if (isCurrent()) {
       if (!sdk) hint.textContent = 'Select Sign in to retry.'
       if (!isAutomatic || !sdk) showFailure(error)
     }
   } finally {
     if (run === revision) {
-      isManual = false
+      operation = 'idle'
       signIn.disabled = false
       signIn.removeAttribute('aria-busy')
       byId('sign-in-label').textContent = 'Sign in'
       if (!isAutomatic && !isSignedIn) signIn.focus({ preventScroll: true })
+      // Only a real background/foreground transition can queue another check.
+      if (isAutomatic) scheduleResume()
     }
   }
 }
 
 signIn.onclick = () => enter(false)
 leave.onclick = async () => {
+  if (!isSignedIn || operation !== 'idle') return
+  clearResume()
+  operation = 'logout'
   ++revision
   leave.disabled = true
   notice.textContent = ''
@@ -209,8 +256,24 @@ leave.onclick = async () => {
     showFailure(error)
   } finally {
     leave.disabled = false
+    operation = 'idle'
   }
 }
 
-if (location.pathname === '/') void enter(true)
-else hint.textContent = ''
+if (location.pathname === '/') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) markBackground()
+    else markForeground()
+  })
+  window.addEventListener('pagehide', markBackground)
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) markForeground()
+  })
+  // Some WebViews only lose window focus. Ignore the SDK's own frame and dialogs.
+  window.addEventListener('blur', () => {
+    if (document.activeElement?.tagName !== 'IFRAME') markBackground()
+  })
+  window.addEventListener('focus', markForeground)
+  if (document.hidden) markBackground()
+  else void enter(true)
+} else hint.textContent = ''

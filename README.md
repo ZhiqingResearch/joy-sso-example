@@ -33,7 +33,8 @@ pnpm dev
 
 ## 登录与数据
 
-- [前端](public/app.js) 只加载官方 `/sdk/joy-sso.js`，按 Folio 的配色、标志、标题和圆角设置 `theme`，由 SDK 决定可用渠道。首页只调用一次 `autoLogin()`，手动登录调用 `login()`。SDK 会复制 CSRF 请求头，轮换后再用新令牌替换实例。
+- [前端](public/app.js) 只加载官方 `/sdk/joy-sso.js`，按 Folio 的配色、标志、标题和圆角设置 `theme`，由 SDK 决定可用渠道。SDK 会复制 CSRF 请求头，轮换后再用新令牌替换实例。
+- 首页首次可见时调用 `autoLogin()`。访客在 Joy App 登录后切回已打开的首页，页面会合并同一次返回的前台事件，再静默检查一次。前提是 App 已同步 WebView 中 Joy 登录所需的 Cookie。本站不接收原生令牌，已有本站会话优先。静默检查失败不会弹窗或轮询，点击 Sign in 仍调用 `login()`。
 - [本站接口](src/modules/auth/auth.controller.ts) 使用同源 Cookie，响应不缓存。刷新或登录后通过会话接口获取用户和印章。登录发起和回调均为 JSON，主页面不跳转。
 - [认证客户端](src/modules/joy/joy-client.ts) 核对固定端点、PKCE、签名、令牌声明、UserInfo 身份和授权状态。授权状态异常时不放行。对外只返回通用错误和请求编号。
 - [用户库](src/modules/auth/store.service.ts) 继续使用 `data/demo.sqlite`。首次启动会作废旧游客会话，保留历史用户和印章。容器运行时需沿用原数据卷。不要把同一份 SQLite 数据交给多个应用实例。
