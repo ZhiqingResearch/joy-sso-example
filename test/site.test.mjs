@@ -7,7 +7,7 @@ import { Settings } from '../dist/config/settings.js'
 import { StoreService } from '../dist/modules/auth/store.service.js'
 import { digest, randomId } from '../dist/modules/auth/types.js'
 
-const origin = 'https://demo.test'
+const origin = 'https://folio.example.com'
 const endpoint = 'https://identity.example.test'
 const env = {
   APP_ORIGIN: origin,
@@ -33,7 +33,8 @@ async function fixture(t, overrides = {}) {
     isActive: true,
     providerCalls: [],
     tokenCalls: 0,
-    fields: ['email'],
+    fields: ['email', 'name', 'picture', 'locale'],
+    socialFields: ['provider_user_id', 'username', 'display_name', 'email', 'phone_number', 'picture'],
     access: randomId(),
     grant: randomId(),
     claims: {},
@@ -42,6 +43,8 @@ async function fixture(t, overrides = {}) {
   const requests = new Map()
   const failures = []
   t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (idp.statusTimeout && String(url).endsWith('/api/auth/sso/status'))
+      throw new DOMException('Timed out', 'TimeoutError')
     try {
       const target = new URL(url)
       assert.equal(target.origin, endpoint)
@@ -69,6 +72,8 @@ async function fixture(t, overrides = {}) {
               web_origin: env.JOY_WEB_ORIGIN,
               redirect_uri: env.JOY_REDIRECT_URI,
               profile_fields: idp.fields,
+              social_fields: idp.socialFields,
+              requestId: 'mock-reference-123',
             },
             { status: idp.checkStatus ?? 200 },
           )
@@ -104,6 +109,9 @@ async function fixture(t, overrides = {}) {
             joy_session: idp.grant,
             joy_login_at: idp.at,
             joy_login_id: idp.loginId,
+            token_type: 'Bearer',
+            expires_in: 300,
+            ...idp.token,
           })
         }
         case '/api/auth/oauth2/userinfo':
@@ -114,8 +122,7 @@ async function fixture(t, overrides = {}) {
             email: idp.email,
             email_verified: idp.verified ?? true,
             name: idp.name,
-            phone_number: idp.phone,
-            phone_number_verified: idp.phoneVerified,
+            social_account: idp.social,
           })
         case '/api/auth/sso/status':
           assert.deepEqual(JSON.parse(init.body), { joy_session: idp.grant })
@@ -141,7 +148,7 @@ async function fixture(t, overrides = {}) {
   function visitor() {
     const cookies = new Map()
     let csrf = ''
-    function send(path, method = 'GET', headers = {}) {
+    function send(path, method = 'GET', headers = {}, body) {
       return new Promise((resolve, reject) => {
         const req = request(
           {
@@ -150,10 +157,11 @@ async function fixture(t, overrides = {}) {
             path,
             method,
             headers: {
-              host: 'demo.test',
+              host: 'folio.example.com',
               cookie: Array.from(cookies, ([name, value]) => name + '=' + value).join('; '),
               'sec-fetch-site': 'same-origin',
               ...(method === 'POST' ? { origin, 'x-csrf-token': csrf } : {}),
+              ...(body ? { 'content-type': 'application/json' } : {}),
               ...headers,
             },
           },
@@ -176,7 +184,7 @@ async function fixture(t, overrides = {}) {
           },
         )
         req.on('error', reject)
-        req.end()
+        req.end(body && JSON.stringify(body))
       })
     }
     async function start(silent = false) {
@@ -204,20 +212,24 @@ async function fixture(t, overrides = {}) {
       await config()
       return send('/logout', 'POST')
     }
-    return { cookies, send, start, signIn, logout, config, session }
+    const completeLogout = async () => {
+      await config()
+      return send('/logout', 'POST', {}, { mode: 'complete' })
+    }
+    return { cookies, send, start, signIn, logout, completeLogout, config, session }
   }
   const first = visitor()
   const initial = await first.config()
   return { ...first, initial, idp, db, visitor }
 }
 
-test('SSO only, no guest tokens, no secret in the browser, origin and CSRF enforced', async (t) => {
+test('SSO home, hidden guest flow, no secret in the browser, origin and CSRF enforced', async (t) => {
   const { send, session, initial } = await fixture(t)
   assert.equal(initial.status, 200)
   assert(!JSON.stringify(initial).includes(env.JOY_CLIENT_SECRET))
   assert.match(initial.headers['set-cookie'][0], /^__Host-folio-.+HttpOnly; Secure; SameSite=Lax/)
   assert.equal(initial.headers['cache-control'], 'no-store')
-  assert.equal((await send('/demo/guest', 'POST')).status, 404)
+  assert.equal((await send('/demo/guest', 'POST', {}, { email: 'not-email' })).status, 400)
   assert.doesNotMatch((await send('/')).data, /guest|<input|<form/i)
   assert.deepEqual(await session(), { authenticated: false })
   assert.equal(
@@ -326,26 +338,30 @@ test('untrusted discovery, wrong credentials and missing email permission fail c
   assert.equal(idp.tokenCalls, 0)
 })
 
-test('verified email preserves user ID and stamps, existing session and binding win', async (t) => {
+test('verified email cannot claim a guest, existing session and Joy binding win', async (t) => {
   const { signIn, db, session, send, idp, logout, initial, config } = await fixture(t)
   db.prepare('INSERT INTO users VALUES (42,?,7,1)').run(idp.email.toUpperCase())
   db.prepare('INSERT INTO legacy_emails VALUES(42,?)').run(idp.email)
+  assert.equal((await signIn()).data.authenticated, false)
+  assert.equal(db.prepare('SELECT count(*) n FROM joy_identities').get().n, 0)
+  assert.equal(db.prepare('SELECT stamps FROM users WHERE id=42').get().stamps, 7)
+  idp.email = 'new@example.test'
   const result = await signIn()
   assert.deepEqual(result.data, { authenticated: true })
   assert.notEqual(result.headers['set-cookie'][0], initial.headers['set-cookie'][0])
   assert.equal((await send('/logout', 'POST')).status, 403)
   const account = await session()
-  assert.equal(account.user.id, 42)
-  assert.equal(account.user.stamps, 7)
-  assert.equal(db.prepare('SELECT eligible FROM users').get().eligible, 0)
+  assert.notEqual(account.user.id, 42)
+  assert.equal(account.user.stamps, 0)
+  assert.equal(db.prepare('SELECT eligible FROM users WHERE id=?').get(account.user.id).eligible, 0)
   assert.deepEqual((await send('/login/joy?sdk=1')).data, { authenticated: true })
   assert.notEqual((await config()).data.csrf, initial.data.csrf)
   await logout()
-  idp.email = 'different@example.test'
+  idp.email = 'traveler@example.test'
   await signIn()
   assert.deepEqual((await session()).user, { ...account.user, email: idp.email })
   assert.equal(db.prepare('SELECT email FROM users WHERE id=42').get().email, 'TRAVELER@EXAMPLE.TEST')
-  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 2)
 })
 
 test('a silent return cannot replace an active site account with another Joy identity', async (t) => {
@@ -363,38 +379,35 @@ test('a silent return cannot replace an active site account with another Joy ide
   assert.equal(db.prepare('SELECT count(*) n FROM pending_signins').get().n, 0)
 })
 
-test('only the signed-in session receives its nickname and verified phone', async (t) => {
+test('only the signed-in session receives its nickname and shared Telegram phone', async (t) => {
   const { signIn, idp, session, visitor, logout } = await fixture(t)
-  idp.fields.push('name', 'phone_number')
   idp.name = '  星河  '
-  idp.phone = '+1 202-555-0118'
-  idp.phoneVerified = true
+  idp.social = { provider: 'telegram', phone_number: '+1 202-555-0118' }
   await signIn()
   const { user } = await session()
   assert.equal(user.nickname, '星河')
-  assert.equal(user.phoneNumber, idp.phone)
+  assert.equal(user.telegramPhone, idp.social.phone_number)
   assert.equal(user.email, idp.email)
   assert.deepEqual(await visitor().session(), { authenticated: false })
   await logout()
   assert.deepEqual(await session(), { authenticated: false })
   idp.name = undefined
-  idp.phoneVerified = false
+  idp.social = undefined
   await signIn()
   const next = await session()
   assert.equal(next.user.id, user.id)
   assert.equal(next.user.nickname, null)
-  assert.equal(next.user.phoneNumber, null)
+  assert.equal(next.user.telegramPhone, null)
 })
 
 test('optional malformed profile claims do not block login or impersonate a nickname', async (t) => {
   const { signIn, idp, session } = await fixture(t)
   idp.name = idp.email
-  idp.phone = { number: '12345' }
-  idp.phoneVerified = true
+  idp.social = { provider: 'telegram', phone_number: { number: '12345' } }
   await signIn()
   const { user } = await session()
   assert.equal(user.nickname, null)
-  assert.equal(user.phoneNumber, null)
+  assert.equal(user.telegramPhone, null)
   assert.equal(user.email, idp.email)
 })
 
@@ -442,14 +455,14 @@ test('one-use callback is browser-bound, rejects wrong issuer, extra and duplica
   const expired = await start()
   db.exec('UPDATE pending_signins SET deadline=0')
   assert.equal((await send(expired)).data.authenticated, false)
-  const stale = await start()
-  const fresh = await start()
-  assert.equal((await send(stale)).data.authenticated, false)
-  assert.equal((await send(fresh + '&state=again')).data.authenticated, false)
+  const firstTab = await start()
+  const secondTab = await start()
+  assert.equal((await send(secondTab + '&state=again')).data.authenticated, false)
   assert.equal(idp.tokenCalls, 0)
-  const responses = await Promise.all([send(fresh), send(fresh)])
+  const responses = await Promise.all([send(firstTab), send(firstTab)])
   assert.equal(responses.filter((r) => r.data.authenticated).length, 1)
   assert.equal(idp.tokenCalls, 1)
+  assert.equal((await send(secondTab)).data.authenticated, false)
 })
 
 test('signature, claims and verified UserInfo must all agree before any account is written', async (t) => {
@@ -502,7 +515,7 @@ test('revocation clears the session, status outages deny access without creating
 
 test('local logout rotates credentials and blocks old or malformed rounds even after browser session loss', async (t) => {
   const { signIn, logout, idp, cookies, config } = await fixture(t)
-  assert.equal((await signIn(true)).data.authenticated, true)
+  assert.equal((await signIn()).data.authenticated, true)
   const result = await logout()
   assert.equal(result.status, 204)
   const marker = [...cookies.keys()].find((name) => name.endsWith('-logout'))
@@ -523,6 +536,196 @@ test('local logout rotates credentials and blocks old or malformed rounds even a
   idp.loginId = undefined
   assert.equal((await signIn(true)).data.authenticated, false)
   assert.equal((await signIn()).data.authenticated, true)
+})
+
+const selectionRequired = { authenticated: false, selectAccount: true }
+const modeHeader = 'x-joy-logout-mode'
+
+test('the site publishes only a configured public SSO3 fingerprint', async (t) => {
+  const pin = 'ab'.repeat(32)
+  const { initial } = await fixture(t, { JOY_SSO3_SDK_SHA256: pin })
+  assert.equal(initial.data.sso3SdkHash, pin)
+  assert.equal(new Settings(env).sso3SdkHash, undefined)
+  assert.equal(new Settings({ ...env, JOY_SSO3_SDK_SHA256: 'yes' }).sso3SdkHash, undefined)
+  assert.equal(
+    new Settings({ ...env, JOY_CLIENT_SECRET: '', JOY_SSO3_SDK_SHA256: pin }).sso3SdkHash,
+    undefined,
+  )
+})
+
+test('a valid proof must belong to the current complete logout marker and browser', async (t) => {
+  const { send, session, start, completeLogout, cookies, config, idp, db } = await fixture(t)
+  await completeLogout()
+  const marker = [...cookies.keys()].find((name) => name.endsWith('-logout'))
+  const first = cookies.get(marker)
+  await completeLogout()
+  idp.token = { joy_account_selected: true }
+  const callback = await start()
+  cookies.set(marker, first)
+  assert.equal((await send(callback)).data.authenticated, false)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
+  await config()
+  assert.notEqual(cookies.get(marker), first)
+  assert.deepEqual(await session(), selectionRequired)
+  const next = await start()
+  const browser = [...cookies.keys()].find((name) => !name.endsWith('-logout'))
+  cookies.delete(browser)
+  await config()
+  assert.equal((await send(next)).data.authenticated, false)
+  assert.equal(db.prepare('SELECT count(*) n FROM pending_signins').get().n, 0)
+  assert.deepEqual(await session(), selectionRequired)
+})
+
+test('logout rejects ambiguous modes, failed CSRF and uncommitted writes without confirmation', async (t) => {
+  const { send, config, signIn, session, db, logout } = await fixture(t)
+  await signIn()
+  await config()
+  const complete = { mode: 'complete' }
+  for (const [body, headers, status] of [
+    [{}, {}, 400],
+    [{ mode: 'normal' }, {}, 400],
+    [{ mode: 'unknown' }, {}, 400],
+    [{ ...complete, selectAccount: true }, {}, 400],
+    [complete, { 'content-type': 'text/plain' }, 400],
+    [complete, { 'x-csrf-token': 'stale' }, 403],
+    [complete, { origin: 'https://other.example.test' }, 403],
+  ]) {
+    const reply = await send('/logout', 'POST', headers, body)
+    assert.equal(reply.status, status)
+    assert.equal(reply.headers[modeHeader], undefined)
+  }
+  assert.equal((await send('/logout?mode=complete', 'POST')).status, 400)
+  db.exec("CREATE TRIGGER fail_write BEFORE INSERT ON browsers BEGIN SELECT RAISE(ABORT,'failed'); END")
+  const failed = await send('/logout', 'POST', {}, complete)
+  assert.equal(failed.status, 503)
+  assert.equal(failed.headers[modeHeader], undefined)
+  assert.equal(failed.headers['set-cookie'], undefined)
+  assert.equal((await session()).authenticated, true)
+  db.exec('DROP TRIGGER fail_write')
+  const normal = await logout()
+  assert.equal(normal.status, 204)
+  assert.equal(normal.headers[modeHeader], undefined)
+})
+
+test('complete logout survives refresh, another ordinary logout, session loss and a new Joy round', async (t) => {
+  const { cookies, idp, send, db, session, signIn, config, logout, completeLogout } = await fixture(t)
+  await signIn()
+  idp.statusTimeout = true
+  const before = idp.providerCalls.length
+  const response = await completeLogout()
+  assert.equal(response.status, 204)
+  assert.equal(response.data, '')
+  assert.equal(response.headers[modeHeader], 'complete')
+  assert.match(response.headers['set-cookie'][1], /-logout=.*HttpOnly; Secure; SameSite=Lax/)
+  assert.equal(response.headers['cache-control'], 'no-store')
+  assert.deepEqual(await session(), selectionRequired)
+  idp.statusTimeout = false
+  idp.loginId = randomId()
+  idp.at = Date.now()
+  assert.equal((await logout()).headers[modeHeader], undefined)
+  assert.deepEqual(await session(), selectionRequired)
+  const marker = [...cookies.keys()].find((name) => name.endsWith('-logout'))
+  const browser = [...cookies.keys()].find((name) => !name.endsWith('-logout'))
+  cookies.delete(marker)
+  assert.deepEqual(await session(), selectionRequired)
+  await config()
+  assert(cookies.has(marker))
+  cookies.delete(browser)
+  assert.deepEqual(await session(), selectionRequired)
+  await config()
+  assert.deepEqual(await session(), selectionRequired)
+  assert.equal((await send('/login/joy?sdk=1&silent=1')).status, 403)
+  assert.equal(db.prepare('SELECT count(*) n FROM pending_signins').get().n, 0)
+  assert.equal(idp.providerCalls.length, before)
+  assert.equal((await signIn()).data.authenticated, false)
+  assert.deepEqual(await session(), selectionRequired)
+})
+
+test('only top-level boolean proof on the current manual transaction can finish selection', async (t) => {
+  const { idp, start, send, signIn, session, completeLogout, config, db } = await fixture(t)
+  const before = await start()
+  await completeLogout()
+  await config()
+  idp.token = { joy_account_selected: true }
+  assert.equal((await send(before)).data.authenticated, false)
+  assert.equal((await send('/login/joy?sdk=1&selectAccount=true')).status, 400)
+  assert.equal((await send((await start()) + '&joy_account_selected=true')).data.authenticated, false)
+  idp.claims = { joy_account_selected: true }
+  for (const proof of [undefined, false, 'true', 1, null]) {
+    idp.token = { joy_account_selected: proof }
+    assert.equal((await signIn()).data.authenticated, false)
+    assert.deepEqual(await session(), selectionRequired)
+  }
+  idp.token = { joy_account_selected: true }
+  const cancelled = await start()
+  assert.equal((await send('/auth/joy/cancel', 'POST')).status, 204)
+  assert.equal((await send(cancelled)).data.authenticated, false)
+  const denied = (await start()).replace(/code=[^&]+/, 'error=consent_required')
+  assert.equal((await send(denied)).data.authenticated, false)
+  const expired = await start()
+  db.prepare('UPDATE pending_signins SET deadline=0').run()
+  assert.equal((await send(expired)).data.authenticated, false)
+  idp.isActive = false
+  assert.equal((await signIn()).data.authenticated, false)
+  idp.isActive = true
+  idp.statusTimeout = true
+  assert.equal((await signIn()).data.authenticated, false)
+  idp.statusTimeout = false
+  assert.deepEqual(await session(), selectionRequired)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
+  assert.equal((await signIn()).data.authenticated, true)
+  assert.equal((await session()).authenticated, true)
+})
+
+test('a newer selection invalidates even an exchange in progress, before either account is written', async (t) => {
+  const { idp, start, send, session, completeLogout, db } = await fixture(t)
+  await completeLogout()
+  idp.token = { joy_account_selected: true }
+  const stale = await start()
+  const earlier = await start()
+  assert.equal((await send(stale)).data.authenticated, false)
+  assert.equal(idp.tokenCalls, 0)
+  const paused = Promise.withResolvers()
+  const proceed = Promise.withResolvers()
+  idp.onCheck = () => {
+    paused.resolve()
+    return proceed.promise
+  }
+  const incoming = send(earlier)
+  await paused.promise
+  const latest = await start()
+  proceed.resolve()
+  assert.equal((await incoming).data.authenticated, false)
+  assert.deepEqual(await session(), selectionRequired)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
+  assert.equal((await send(latest)).data.authenticated, true)
+})
+
+test('selecting B leaves A bound on another browser and late A cannot replace B or leak its profile', async (t) => {
+  const { idp, signIn, start, send, session, visitor, completeLogout, db, cookies } = await fixture(t)
+  idp.name = 'First'
+  idp.social = { provider: 'telegram', phone_number: '+12345678' }
+  await signIn()
+  const first = await session()
+  const other = visitor()
+  await other.config()
+  await other.signIn(true)
+  await completeLogout()
+  idp.token = { joy_account_selected: true }
+  const late = await start()
+  idp.email = 'second@example.test'
+  idp.name = 'Second'
+  idp.sub = 'identity-two'
+  delete idp.social
+  assert.equal((await signIn()).data.authenticated, true)
+  assert.equal((await send(late)).data.authenticated, false)
+  const second = await session()
+  assert.notEqual(second.user.id, first.user.id)
+  assert.equal(second.user.nickname, 'Second')
+  assert.equal(second.user.telegramPhone, null)
+  assert.deepEqual(await other.session(), first)
+  assert.equal(db.prepare('SELECT count(*) n FROM joy_identities').get().n, 2)
+  assert(![...cookies.keys()].some((name) => name.endsWith('-logout')))
 })
 
 test('logout while status is pending invalidates the callback before account creation', async (t) => {
@@ -568,4 +771,128 @@ test('old timestamps, repeated IDs and invalid clocks allow only explicit sign-i
     assert.equal((await signIn(true)).data.authenticated, false)
   }
   assert.equal((await signIn()).data.authenticated, true)
+})
+
+test('first silent visit never registers; an explicit email-less login enables future silent visits', async (t) => {
+  const { signIn, db, idp, visitor, session, send, config } = await fixture(t)
+  idp.email = undefined
+  idp.social = {
+    provider: 'telegram',
+    email: 'other@example.test',
+    provider_user_id: '12345678909876543210',
+  }
+  assert.equal((await signIn(true)).data.authenticated, false)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
+  assert.equal(db.prepare('SELECT count(*) n FROM joy_identities').get().n, 0)
+  assert.equal((await signIn()).data.authenticated, true)
+  const first = await session()
+  assert.equal(first.user.email, null)
+  await config()
+  assert.equal((await send('/demo/guest', 'POST', {}, { email: 'other@example.test' })).status, 409)
+  assert.deepEqual(await session(), first)
+  const other = visitor()
+  await other.config()
+  assert.equal((await other.signIn(true)).data.authenticated, true)
+  assert.deepEqual(await other.session(), first)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+})
+
+test('a live guest never authenticates, transfers stamps or reopens a formal account', async (t) => {
+  const { send, config, session, signIn, idp, db, logout } = await fixture(t)
+  const guest = await send('/demo/guest', 'POST', {}, { email: idp.email })
+  assert.equal(guest.status, 200)
+  assert.deepEqual(await session(), { authenticated: false })
+  assert.equal((await signIn()).data.authenticated, false)
+  assert.equal((await config()).data.guest.id, guest.data.guest.id)
+  idp.email = 'separate@example.test'
+  assert.equal((await signIn(true)).data.authenticated, false)
+  assert.equal((await signIn()).data.authenticated, true)
+  assert.equal((await config()).data.guest, undefined)
+  const formal = await session()
+  assert.notEqual(formal.user.id, guest.data.guest.id)
+  assert.equal(formal.user.stamps, 0)
+  await logout()
+  await config()
+  assert.equal((await send('/demo/guest', 'POST', {}, { email: idp.email })).status, 409)
+  assert.equal(db.prepare('SELECT stamps FROM users WHERE id=?').get(guest.data.guest.id).stamps, 1)
+})
+
+test('a different app, callback, denial or late flow never reaches token exchange', async (t) => {
+  const { start, idp, db, send } = await fixture(t)
+  const wrongApp = await start()
+  db.prepare('UPDATE pending_signins SET client_id=?').run('unregistered')
+  assert.equal((await send(wrongApp)).data.authenticated, false)
+  const wrongRedirect = await start()
+  db.prepare('UPDATE pending_signins SET redirect_uri=?').run(origin + '/wrong')
+  assert.equal((await send(wrongRedirect)).data.authenticated, false)
+  const denied = await start()
+  const failure = await send(denied.replace(/code=[^&]+/, 'error=consent_required'))
+  assert.equal(failure.status, 200)
+  assert.equal(failure.headers['referrer-policy'], 'no-referrer')
+  assert.equal(failure.headers['cache-control'], 'no-store')
+  assert.equal(failure.data.error, 'SIGN_IN_FAILED')
+  assert.equal((await send(denied)).data.authenticated, false)
+  assert.equal((await send((await start()) + '&error=refused')).data.authenticated, false)
+  assert.equal((await send((await start()).replace('callback?', 'callback/?'))).data.authenticated, false)
+  assert.equal(idp.tokenCalls, 0)
+})
+
+test('grant type, lifetime, opaque handle and multiple audiences are validated', async (t) => {
+  const { signIn, idp, db } = await fixture(t)
+  for (const token of [
+    { token_type: 'Basic' },
+    { token_type: undefined },
+    { expires_in: 0 },
+    { expires_in: '300' },
+    { expires_in: 301 },
+    { joy_session: 'missing' },
+    { access_token: '' },
+    { id_token: undefined },
+  ]) {
+    idp.token = token
+    assert.equal((await signIn()).data.authenticated, false)
+  }
+  idp.token = {}
+  idp.claims = { aud: [env.JOY_CLIENT_ID, 'other'] }
+  assert.equal((await signIn()).data.authenticated, false)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
+  idp.claims.azp = env.JOY_CLIENT_ID
+  assert.equal((await signIn()).data.authenticated, true)
+})
+
+test('status timeout denies access and never prevents local logout', async (t) => {
+  const { signIn, send, logout, session, idp } = await fixture(t)
+  await signIn()
+  idp.statusTimeout = true
+  assert.equal((await send('/auth/joy/session')).status, 503)
+  const previous = idp.providerCalls.length
+  assert.equal((await logout()).status, 204)
+  assert.deepEqual(await session(), { authenticated: false })
+  assert.equal(idp.providerCalls.length, previous)
+})
+
+test('disabled social permission blocks registration, missing Telegram number does not', async (t) => {
+  const { send, signIn, session, idp } = await fixture(t)
+  idp.socialFields.pop()
+  assert.equal((await send('/login/joy?sdk=1')).status, 503)
+  idp.socialFields.push('picture')
+  idp.social = { provider: 'telegram', username: 'traveler' }
+  assert.equal((await signIn()).data.authenticated, true)
+  assert.equal((await session()).user.telegramPhone, null)
+})
+
+test('cancel during exchange invalidates the callback before any new user is written', async (t) => {
+  const { idp, send, db, signIn } = await fixture(t)
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  idp.onProfile = () => {
+    started.resolve()
+    return release.promise
+  }
+  const response = signIn()
+  await started.promise
+  assert.equal((await send('/auth/joy/cancel', 'POST')).status, 204)
+  release.resolve()
+  assert.equal((await response).data.authenticated, false)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
 })

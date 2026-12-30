@@ -1,249 +1,381 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { setImmediate as settle } from 'node:timers/promises'
 import { Script } from 'node:vm'
 
 const app = new Script(readFileSync(new URL('../public/app.js', import.meta.url), 'utf8'))
+const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8')
+const css = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8')
+const tokens = new Map(
+  [...css.matchAll(/(--[\w-]+):\s*([^;]+);/g)].map(([, name, value]) => [name, value]),
+)
 const guest = { authenticated: false }
 const local = { authenticated: true, user: { id: 7, stamps: 2 } }
 const other = { authenticated: true, user: { id: 9, stamps: 0 } }
 
-// Run the actual page with a controlled SDK and clock. No live cookie, network or browser is used.
-function createPage({ pathname = '/', hidden = false } = {}) {
+// The SDK owns page events. This fixture only delivers its public callbacks and method results.
+function createPage(pathname = '/', initial = guest, width = 1440) {
   const fields = new Map()
   function byId(id) {
     if (!fields.has(id)) {
       fields.set(id, {
-        hidden: id === 'profile',
+        hidden: id === 'profile' || id === 'logout-complete',
+        showModal() {
+          this.open = true
+        },
+        close() {
+          this.open = false
+        },
+        get disabled() {
+          return this.isDisabled ?? false
+        },
+        set disabled(value) {
+          assert.notEqual(id, 'sign-in')
+          this.isDisabled = value
+        },
         textContent: '',
         classList: { toggle() {} },
         focus() {},
-        setAttribute() {},
+        setAttribute() {
+          assert.notEqual(id, 'sign-in')
+        },
         removeAttribute() {},
       })
     }
     return fields.get(id)
   }
-  const timers = new Set()
   const calls = []
   const clients = []
   const requests = []
+  const logoutHeaders = []
+  const logoutArgs = []
+  const updates = []
   const replies = {
     config: { enabled: true, csrf: 'first', webOrigin: 'https://sdk.example.test' },
     session: guest,
-    autoLogin: guest,
+    autoLogin: initial,
     login: local,
     logout: true,
   }
-  const window = new EventTarget()
-  window.JoySSO = {
+  const api = {
     init(options) {
       clients.push(options)
-      return Object.fromEntries(
-        ['autoLogin', 'login', 'logout', 'destroy', 'preload'].map((method) => [
-          method,
-          () => {
-            calls.push(method)
-            return replies[method]
-          },
-        ]),
-      )
+      let headers = { ...options.csrfHeaders }
+      return {
+        autoLogin() {
+          calls.push('autoLogin')
+          if (initial.authenticated) options.onSuccess(initial.user)
+          return replies.autoLogin
+        },
+        login(button) {
+          assert.equal(button, byId('sign-in'))
+          calls.push('login')
+          return replies.login
+        },
+        preload() {
+          calls.push('preload')
+        },
+        setCsrfHeaders(next) {
+          headers = { ...next }
+          updates.push(headers)
+        },
+        logout(...args) {
+          calls.push('logout')
+          logoutArgs.push(JSON.parse(JSON.stringify(args)))
+          if (replies.logout instanceof Error) throw replies.logout
+          logoutHeaders.push(headers)
+          if (headers['X-CSRF-Token'] !== replies.config.csrf) return false
+          if (replies.afterLogout) replies.config = replies.afterLogout
+          return replies.logout
+        },
+      }
     },
   }
-  const document = Object.assign(new EventTarget(), {
-    hidden,
-    getElementById: byId,
-    querySelector: () => ({ decode: async () => {} }),
-    createElement: () => ({ getContext: () => ({ drawImage() {} }), toDataURL: () => 'data:image/png,' }),
-    head: { append: (script) => script.onload() },
-  })
+  const addEventListener = (event) => assert.fail('Unexpected page listener: ' + event)
   app.runInNewContext({
-    document,
-    window,
     location: { pathname },
     AbortSignal,
-    setTimeout: (callback) => {
-      timers.add(callback)
-      return callback
+    window: { JoySSO: api, addEventListener, innerWidth: width },
+    TextEncoder,
+    crypto: { subtle: { digest: async (_, value) => createHash('sha256').update(value).digest() } },
+    getComputedStyle: () => ({ colorScheme: 'light', getPropertyValue: (name) => tokens.get(name) }),
+    document: {
+      addEventListener,
+      getElementById: byId,
+      querySelector: () => ({ decode: async () => {} }),
+      createElement: () => ({
+        getContext: () => ({ drawImage() {} }),
+        toDataURL: () => 'data:image/png,',
+      }),
+      head: { append: (script) => script.onload() },
     },
-    clearTimeout: (callback) => timers.delete(callback),
-    fetch: async (url) => {
-      requests.push(url)
+    fetch: async (url, options) => {
+      requests.push({ url, options })
       const json = url === '/example/config' ? replies.config : replies.session
       return { ok: true, json: () => json }
     },
   })
-
-  function emit(type, properties) {
-    window.dispatchEvent(Object.assign(new Event(type), properties))
-  }
-  function setHidden(value) {
-    document.hidden = value
-    document.dispatchEvent(new Event('visibilitychange'))
-  }
-  function resume() {
-    setHidden(true)
-    setHidden(false)
-    emit('focus')
-    emit('pageshow', { persisted: true })
-  }
-  async function tick() {
-    for (const callback of [...timers]) {
-      timers.delete(callback)
-      callback()
-    }
-    await settle()
-  }
-  return { byId, calls, clients, requests, replies, document, emit, setHidden, resume, tick }
+  const sdkHash = createHash('sha256').update(api.init.toString()).digest('hex')
+  return { byId, calls, clients, requests, replies, logoutHeaders, updates, sdkHash, logoutArgs }
 }
 
-test('a foreground burst checks once and displays only the current site account', async () => {
-  const { calls, replies, requests, byId, emit, resume, tick } = createPage()
-  await settle()
-  emit('focus')
-  emit('pageshow', { persisted: false })
-  await tick()
-  assert.deepEqual(calls, ['autoLogin'])
+test('home calls autoLogin once and renders subsequent SDK success without scheduling a check', async () => {
+  const { byId, calls, clients, requests, replies } = createPage()
   replies.autoLogin = other
-  replies.session = local
-  resume()
-  emit('focus')
-  await tick()
+  await settle()
+  assert.equal(byId('profile').hidden, true)
+  await clients[0].onSuccess(local.user)
+  await clients[0].onSuccess(other.user)
   assert.equal(byId('user-id').textContent, '#7')
   assert.equal(byId('profile').hidden, false)
-  resume()
-  await tick()
-  assert.deepEqual(calls, ['autoLogin', 'autoLogin'])
-  assert.deepEqual(requests, ['/example/config', '/example/config', '/auth/joy/session'])
+  assert.deepEqual(calls, ['autoLogin'])
+  assert.deepEqual(
+    requests.map((request) => request.url),
+    ['/example/config'],
+  )
 })
 
-test('hidden startup, page cache restore and focus-only return never poll or open a modal', async () => {
-  const { calls, replies, byId, setHidden, emit, tick } = createPage({ hidden: true })
-  emit('focus')
-  await tick()
-  assert.deepEqual(calls, [])
-  setHidden(false)
-  await tick()
-  emit('pagehide')
-  emit('pageshow', { persisted: true })
-  replies.autoLogin = Promise.reject(new Error('offline'))
-  await tick()
-  emit('focus')
-  await tick()
-  assert.deepEqual(calls, ['autoLogin', 'autoLogin'])
-  assert.equal(byId('notice').textContent, '')
-  replies.autoLogin = other
-  replies.session = guest
-  emit('blur')
-  emit('focus')
-  await tick()
-  assert.deepEqual(calls, ['autoLogin', 'autoLogin', 'autoLogin'])
+test('missing SDK user requires a current, authenticated site session', async () => {
+  const { byId, clients, requests, replies } = createPage()
+  await settle()
+  replies.session = { authenticated: false, user: other.user }
+  await clients[0].onSuccess()
   assert.equal(byId('profile').hidden, true)
+  replies.session = { authenticated: true }
+  await clients[0].onSuccess(null)
+  assert.equal(byId('profile').hidden, false)
+  assert.equal(byId('user-id').textContent, '—')
+
+  assert.equal(requests.at(-1).url, '/auth/joy/session')
+  assert.equal(requests.at(-1).options.credentials, 'same-origin')
+})
+
+test('one SDK instance follows both CSRF rotations, including an immediate post-logout cancellation', async () => {
+  const { byId, calls, clients, replies, requests, updates, logoutHeaders } = createPage()
+  await settle()
+  const lateSession = Promise.withResolvers()
+  replies.session = lateSession.promise
+  const late = clients[0].onSuccess()
+  await clients[0].onSuccess(local.user)
+  replies.config = { ...replies.config, csrf: 'signed-in' }
+  const guestConfig = Promise.withResolvers()
+  replies.afterLogout = guestConfig.promise
+  byId('leave').onclick()
+  await byId('logout-normal').onclick()
+  assert.deepEqual(logoutHeaders, [{ 'X-CSRF-Token': 'signed-in' }])
+  assert.equal(byId('profile').hidden, true)
+  lateSession.resolve(local)
+  await late
+  assert.equal(byId('profile').hidden, true)
+  replies.login = { authenticated: false, error: 'cancelled' }
+  const login = byId('sign-in').onclick()
+  assert.deepEqual(calls, ['autoLogin', 'logout', 'login'])
+  guestConfig.resolve({ enabled: true, csrf: 'after-logout' })
+  await login
+  assert.deepEqual(updates, [{ 'X-CSRF-Token': 'signed-in' }, { 'X-CSRF-Token': 'after-logout' }])
+  assert.equal(requests.at(-1).url, '/auth/joy/cancel')
+  assert.equal(requests.at(-1).options.headers['X-CSRF-Token'], 'after-logout')
+  assert.deepEqual(calls, ['autoLogin', 'logout', 'login', 'preload'])
+  assert.equal(clients.length, 1)
+  replies.session = other
+  await clients[0].onSuccess(other.user)
+  assert.equal(byId('user-id').textContent, '#9')
+})
+
+test('a rejected logout keeps the account and the same SDK for retry', async () => {
+  const { byId, calls, clients, replies, logoutHeaders, updates, logoutArgs } = createPage()
+  await settle()
+  await clients[0].onSuccess(local.user)
+  replies.session = local
+  replies.logout = false
+  byId('leave').onclick()
+  await byId('logout-normal').onclick()
+  assert.equal(byId('user-id').textContent, '#7')
+  assert.match(byId('notice').textContent, /Could not confirm sign-out/)
+  assert.deepEqual(logoutHeaders, [{ 'X-CSRF-Token': 'first' }])
+  assert.deepEqual(updates, [])
+  replies.logout = true
+  replies.config = { ...replies.config, csrf: 'rotated' }
+  replies.afterLogout = { ...replies.config, csrf: 'guest' }
+  byId('leave').onclick()
+  await byId('logout-normal').onclick()
+  await settle()
+  assert.deepEqual(logoutHeaders.at(-1), { 'X-CSRF-Token': 'rotated' })
+  assert.equal(byId('profile').hidden, true)
+  assert.equal(byId('user-id').textContent, '—')
+  assert.deepEqual(calls, ['autoLogin', 'logout', 'logout'])
+  assert.deepEqual(logoutArgs, [[], []])
+  assert.equal(clients.length, 1)
+})
+
+test('an early click shares startup and only onSuccess can display an account', async () => {
+  const { byId, calls, clients, replies, requests } = createPage()
+  const pending = Promise.withResolvers()
+  replies.autoLogin = pending.promise
+  assert.equal(byId('sign-in').disabled, false)
+  await byId('sign-in').onclick()
+  await settle()
+  assert.equal(byId('profile').hidden, true)
+  assert.deepEqual(calls, ['autoLogin'])
+  await byId('sign-in').onclick()
+  await clients[0].onSuccess(other.user)
+  pending.resolve(local)
+  await settle()
+  assert.equal(clients.length, 1)
+  assert.equal(requests.length, 1)
+  assert.deepEqual(calls, ['autoLogin', 'login'])
+  assert.equal(byId('user-id').textContent, '#9')
+})
+
+test('logout after a success notification ignores a late cancellation from the same login', async () => {
+  const { byId, clients, replies, calls, requests } = createPage()
+  await settle()
+  const pending = Promise.withResolvers()
+  replies.login = pending.promise
+  const login = byId('sign-in').onclick()
+  await clients[0].onSuccess(local.user)
+  byId('leave').onclick()
+  await byId('logout-normal').onclick()
+  await settle()
+  pending.resolve({ authenticated: false, error: 'cancelled' })
+  await login
+  assert.deepEqual(calls, ['autoLogin', 'login', 'logout'])
+  assert.equal(
+    requests.some(({ url }) => url === '/auth/joy/cancel'),
+    false,
+  )
+  assert.equal(byId('profile').hidden, true)
+  assert.equal(byId('sign-in-label').textContent, '')
   assert.equal(byId('sign-in').disabled, false)
 })
 
-test('a real return during an older silent check queues one fresh check and discards stale results', async () => {
-  const { calls, replies, byId, resume, tick } = createPage()
-  const pending = Promise.withResolvers()
-  replies.autoLogin = pending.promise
+test('non-home pages only use manual login and cancellation uses the site CSRF header', async () => {
+  const { byId, clients, calls, requests, replies } = createPage('/index.html')
   await settle()
-  resume()
-  resume()
-  await tick()
-  assert.deepEqual(calls, ['autoLogin'])
-  replies.autoLogin = guest
-  pending.resolve(other)
-  await settle()
-  assert.equal(byId('profile').hidden, true)
-  await tick()
-  await tick()
-  assert.deepEqual(calls, ['autoLogin', 'autoLogin'])
-  assert.equal(byId('profile').hidden, true)
+  assert.equal(clients.length, 1)
+  assert.equal(byId('sign-in').disabled, false)
+  replies.login = { authenticated: false, error: 'cancelled' }
+  await byId('sign-in').onclick()
+  assert.equal(clients.length, 1)
+  assert.deepEqual(calls, ['login', 'preload'])
+  const { url, options } = requests.at(-1)
+  assert.equal(url, '/auth/joy/cancel')
+  assert.equal(options.method, 'POST')
+  assert.equal(options.headers['X-CSRF-Token'], 'first')
+  assert.equal(byId('sign-in').disabled, false)
 })
 
-test('window blur during an initial check waits for real focus and ignores iframe focus', async () => {
-  const { calls, replies, document, byId, emit, tick } = createPage()
-  const pending = Promise.withResolvers()
-  replies.autoLogin = pending.promise
-  await settle()
-  emit('blur')
-  pending.resolve(other)
-  await settle()
-  await tick()
-  assert.equal(byId('profile').hidden, true)
-  assert.deepEqual(calls, ['autoLogin'])
-  replies.autoLogin = guest
-  emit('focus')
-  await tick()
-  document.activeElement = { tagName: 'IFRAME' }
-  emit('blur')
-  emit('focus')
-  await tick()
-  assert.deepEqual(calls, ['autoLogin', 'autoLogin'])
+test('the live button is present on load and receives no busy flags from Folio', async () => {
+  const tag = html.match(/<button\b[^>]*id="sign-in"[^>]*>/)?.[0]
+  assert.match(tag, /type="button"/)
+  assert.match(tag, /data-sso-login/)
+  assert.doesNotMatch(tag, /disabled|data-loading|aria-busy/)
+  for (const [width, expected] of [
+    [320, 294],
+    [390, 359],
+    [768, 445],
+  ]) {
+    const { clients, byId } = createPage('/index.html', guest, width)
+    await settle()
+    assert.equal(clients[0].loginButton, byId('sign-in'))
+    assert.equal(clients[0].theme.width, expected)
+    assert.equal(clients[0].theme.fontSize, 14)
+    assert.equal(clients[0].theme.borderRadius, 18)
+    assert.equal(clients[0].theme.primaryColor, '#133b3b')
+    assert.equal(clients[0].theme.backgroundColor, '#fffefa')
+    assert.equal(clients[0].theme.textColor, '#162f31')
+    assert.equal(clients[0].theme.logo, 'data:image/png,')
+    assert.equal(clients[0].redirectUri, undefined)
+  }
 })
 
-test('manual login supersedes a running check; its late result cannot undo login or logout', async () => {
-  const { calls, replies, clients, byId, resume, tick } = createPage()
+test('slow login uses the actual button synchronously and suppresses duplicate clicks', async () => {
+  const { byId, calls, replies, clients } = createPage()
   await settle()
-  const silent = Promise.withResolvers()
-  const manual = Promise.withResolvers()
-  replies.autoLogin = silent.promise
-  replies.login = manual.promise
-  resume()
-  await tick()
-  const clicked = byId('sign-in').onclick()
-  await settle()
-  clients[0].onError({ code: 'offline' })
+  const pending = Promise.withResolvers()
+  replies.login = pending.promise
+  const button = byId('sign-in')
+  const login = button.onclick()
+  assert.deepEqual(calls, ['autoLogin', 'login'])
+  await button.onclick()
+  assert.deepEqual(calls, ['autoLogin', 'login'])
+  pending.resolve({ authenticated: false, error: 'cancelled' })
+  await login
   assert.equal(byId('notice').textContent, '')
-  resume()
-  await tick()
-  assert.deepEqual(calls, ['autoLogin', 'autoLogin', 'destroy', 'login'])
-  manual.resolve(local)
-  await clicked
-  assert.equal(byId('user-id').textContent, '#7')
-  const leaving = Promise.withResolvers()
-  replies.logout = leaving.promise
-  const logout = byId('leave').onclick()
+  replies.login = local
+  await button.onclick()
+  assert.deepEqual(calls, ['autoLogin', 'login', 'preload', 'login'])
+  assert.equal(clients[0].loginButton, button)
+  assert.equal(clients.length, 1)
+})
+
+test('an SDK event after logout requires a new confirmed session, never stale profile data', async () => {
+  const { clients, byId, replies } = createPage('/', local)
   await settle()
-  resume()
-  await tick()
-  leaving.resolve(true)
-  await logout
-  silent.resolve(other)
-  await settle()
-  await tick()
+  byId('leave').onclick()
+  await byId('logout-normal').onclick()
+  await clients[0].onSuccess(local.user)
   assert.equal(byId('profile').hidden, true)
-  assert.equal(byId('user-id').textContent, '')
-  assert.deepEqual(calls.slice(4), ['logout', 'destroy'])
+  replies.session = { authenticated: true, user: { id: 12, stamps: 0 } }
+  await clients[0].onSuccess(local.user)
+  assert.equal(byId('user-id').textContent, '#12')
 })
 
-test('a click during foreground configuration shares it and uses the rotated CSRF value', async () => {
-  const { calls, clients, replies, byId, resume, tick } = createPage()
-  await settle()
-  const pending = Promise.withResolvers()
-  replies.config = pending.promise
-  resume()
-  await tick()
-  const clicked = byId('sign-in').onclick()
-  assert.deepEqual(calls, ['autoLogin'])
-  pending.resolve({ enabled: true, csrf: 'next' })
-  await clicked
-  assert.deepEqual(calls, ['autoLogin', 'destroy', 'login'])
-  assert.equal(clients[1].csrfHeaders['X-CSRF-Token'], 'next')
-  assert.equal(byId('user-id').textContent, '#7')
+test('only the verified SDK offers complete logout, cancelling does not send requests', async () => {
+  assert.match(html, /<button[^>]*type="button"[^>]*data-sso-complete-logout[^>]*hidden/)
+  for (const hash of [undefined, 'a'.repeat(64), 'verified']) {
+    const { byId, replies, requests, sdkHash, logoutArgs } = createPage('/', local)
+    replies.config.sso3SdkHash = hash === 'verified' ? sdkHash : hash
+    await settle()
+    byId('leave').onclick()
+    assert.equal(byId('logout-dialog').open, true)
+    assert.equal(byId('logout-complete').hidden, hash !== 'verified')
+    if (hash !== 'verified') assert.equal(byId('logout-complete').onclick, undefined)
+    byId('logout-cancel').onclick()
+    assert.equal(byId('logout-dialog').open, false)
+    assert.deepEqual(
+      requests.map((item) => item.url),
+      ['/example/config'],
+    )
+    assert.deepEqual(logoutArgs, [])
+  }
 })
 
-test('a pending return yields to a click, and non-home documents never auto-login', async () => {
-  const home = createPage()
-  const callback = createPage({ pathname: '/auth/joy/callback' })
+test('complete sign-out refreshes CSRF, sends one explicit mode and clears all profile fields', async () => {
+  const user = { ...local.user, nickname: 'Traveler', email: 'a@example.test', telegramPhone: '123456' }
+  const { byId, calls, replies, sdkHash, logoutArgs, logoutHeaders } = createPage('/', {
+    authenticated: true,
+    user,
+  })
+  replies.config.sso3SdkHash = sdkHash
   await settle()
-  home.resume()
-  await home.byId('sign-in').onclick()
-  await home.tick()
-  assert.deepEqual(home.calls, ['autoLogin', 'login'])
-  callback.resume()
-  await callback.tick()
-  assert.deepEqual(callback.calls, [])
-  assert.deepEqual(callback.requests, [])
+  replies.config.csrf = 'rotated'
+  byId('leave').onclick()
+  const first = byId('logout-complete').onclick()
+  await byId('logout-normal').onclick()
+  await first
+  assert.deepEqual(calls, ['autoLogin', 'logout'])
+  assert.deepEqual(logoutHeaders, [{ 'X-CSRF-Token': 'rotated' }])
+  assert.deepEqual(logoutArgs, [[{ mode: 'complete' }]])
+  assert.equal(byId('profile').hidden, true)
+  for (const id of ['nickname', 'email', 'telegram-phone']) assert.equal(byId(id).textContent, '')
+  for (const id of ['user-id', 'stamps']) assert.equal(byId(id).textContent, '—')
+})
+
+test('unconfirmed complete logout always reconciles the session without retry or downgrade', async () => {
+  for (const result of [false, undefined, 'true', new Error('timeout')]) {
+    const { replies, sdkHash, byId, logoutArgs, requests } = createPage('/', local)
+    replies.config.sso3SdkHash = sdkHash
+    await settle()
+    replies.logout = result
+    replies.session = result === false ? local : { ...guest, selectAccount: true }
+    byId('leave').onclick()
+    await byId('logout-complete').onclick()
+    assert.equal(byId('profile').hidden, !replies.session.authenticated)
+    assert.match(byId('notice').textContent, /confirm sign-out/)
+    assert.equal(requests.filter(({ url }) => url === '/auth/joy/session').length, 1)
+    assert.deepEqual(logoutArgs, [[{ mode: 'complete' }]])
+  }
 })

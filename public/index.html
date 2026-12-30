@@ -24,10 +24,10 @@
           <p class="kicker">Your travel journal</p>
           <h1 id="welcome-title">Pick up where<br />you left off.</h1>
           <p>Sign in to revisit your travels and keep your stamps together in Folio.</p>
-          <button id="sign-in" class="primary" type="button" disabled>
+          <button id="sign-in" class="primary" type="button" data-sso-login>
             <span id="sign-in-label">Sign in</span> <span aria-hidden="true">→</span>
           </button>
-          <p class="note" id="hint">Checking your journal…</p>
+          <p class="note" id="hint">Sign in securely to open your journal.</p>
         </section>
         <section id="profile" hidden>
           <p class="kicker" id="kind">Signed in</p>
@@ -42,8 +42,8 @@
               <dd id="email" dir="ltr"></dd>
             </div>
             <div>
-              <dt>Phone</dt>
-              <dd id="phone-number" dir="ltr"></dd>
+              <dt>Telegram</dt>
+              <dd id="telegram-phone" dir="ltr"></dd>
             </div>
           </dl>
           <dl class="stats">
@@ -56,11 +56,24 @@
               <dd id="stamps"></dd>
             </div>
           </dl>
-          <button class="secondary" id="leave">Sign out</button>
+          <button type="button" class="secondary" id="leave" aria-haspopup="dialog">Sign out</button>
         </section>
         <p id="notice" role="status" aria-live="polite"></p>
       </article>
     </main>
+    <dialog id="logout-dialog" aria-labelledby="logout-title">
+      <h2 id="logout-title">Sign out of Folio?</h2>
+      <p>This only affects Folio. You’ll stay signed in to other sites and apps.</p>
+      <button id="logout-normal" class="primary" type="button" autofocus>
+        Sign out
+        <span>You may sign straight back in to this account next time.</span>
+      </button>
+      <button id="logout-complete" class="secondary" type="button" data-sso-complete-logout hidden>
+        Sign out and choose an account next time
+        <span>Folio will wait for you to choose before signing you in.</span>
+      </button>
+      <button id="logout-cancel" type="button">Cancel</button>
+    </dialog>
     <footer>
       <span>Folio Travel Journal</span><span>Vol. 01 &nbsp; / &nbsp; The Italian coast</span>
     </footer>

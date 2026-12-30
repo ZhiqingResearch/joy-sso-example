@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto'
 
 export type LoginIssue =
   | 'CONFIGURATION'
+  | 'MANUAL_REQUIRED'
+  | 'INVALID_REQUEST'
+  | 'REDIRECT_URI_MISMATCH'
+  | 'RATE_LIMITED'
   | 'DISCOVERY'
   | 'CHECK'
   | 'POLICY'

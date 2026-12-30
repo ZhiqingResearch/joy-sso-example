@@ -4,10 +4,13 @@ export const randomId = () => randomBytes(32).toString('base64url')
 export const digest = (value: string) => createHash('sha256').update(value).digest('base64url')
 
 export interface SignIn {
+  clientId: string
+  redirectUri: string
   state: string
   nonce: string
   verifier: string
   silent: boolean
+  selectionId?: string
   version: number
   deadline: number
 }
@@ -15,15 +18,17 @@ export interface SignIn {
 export interface Logout {
   time: number
   loginId: string | null
+  selectionId?: string
 }
 
 export interface JoyProfile {
   email?: string
   nickname?: string
-  phoneNumber?: string
+  telegramPhone?: string
 }
 
 export interface BrowserState {
+  guestId?: number
   csrf: string
   version: number
   logout?: Logout
@@ -31,6 +36,7 @@ export interface BrowserState {
     userId: number
     grant: string
     loginId: string | null
+    loginTime: number | null
     expires: number
     profile?: JoyProfile
   }

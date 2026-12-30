@@ -75,7 +75,7 @@ export async function createApp(settings: Settings) {
       req.originalUrl === '/'
     )
       return res.redirect(302, site.origin + '/')
-    if (req.headers.host !== site.host) return res.sendStatus(403)
+    if (req.headers.host !== site.host) return res.status(403).json({ error: 'REQUEST_FAILED' })
     if (settings.secret && req.method === 'GET' && (req.path === '/' || req.path === '/index.html')) {
       res.setHeader('Link', loginHints)
       // Share the cached registration check with /login/joy while the browser loads the SDK.
@@ -85,15 +85,18 @@ export async function createApp(settings: Settings) {
   })
   app.useStaticAssets(resolve('public'))
   app.use((req: SiteRequest, res: Response, next: NextFunction) => {
-    if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')
-      return res.sendStatus(403)
-    if (req.path.startsWith('/demo/')) return res.sendStatus(404)
-    if (req.method !== 'GET' && req.method !== 'POST') return res.sendStatus(405)
+    if (
+      (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') ||
+      (req.headers.origin !== undefined && req.headers.origin !== site.origin)
+    )
+      return res.status(403).json({ error: 'REQUEST_FAILED' })
+    if (req.method !== 'GET' && req.method !== 'POST')
+      return res.status(405).json({ error: 'REQUEST_FAILED' })
     cookies.read(req)
     if (req.method === 'POST') {
       const active = store.readBrowser(req.browserKey)
       if (!active || req.headers.origin !== site.origin || req.headers['x-csrf-token'] !== active.csrf)
-        return res.sendStatus(403)
+        return res.status(403).json({ error: 'REQUEST_FAILED' })
     }
     next()
   })

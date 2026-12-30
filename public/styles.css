@@ -2,15 +2,20 @@
   box-sizing: border-box;
 }
 :root {
+  color-scheme: light;
   font:
     16px/1.55 'Segoe UI',
     Arial,
     sans-serif;
-  color: #162f31;
+  color: var(--text);
   background: #f5f2eb;
+  --text: #162f31;
   --ink: #133b3b;
   --paper: #fffefa;
   --muted: #5b6966;
+  --dialog-max-width: 445px;
+  --dialog-radius: 18px;
+  --dialog-font-size: 14px;
 }
 body {
   margin: auto;
@@ -53,7 +58,8 @@ header {
   background: #d57846;
   border-radius: 50%;
 }
-button {
+button,
+input {
   font: inherit;
   color: inherit;
 }
@@ -68,7 +74,8 @@ button:disabled {
   opacity: 0.65;
   cursor: wait;
 }
-button:focus-visible {
+button:focus-visible,
+input:focus-visible {
   outline: 3px solid #da884e;
   outline-offset: 3px;
 }
@@ -144,6 +151,23 @@ p {
   margin: 0 0 24px;
   overflow-wrap: anywhere;
 }
+label {
+  display: block;
+  margin: 0 0 7px;
+  font-weight: 600;
+  font-size: 14px;
+}
+input {
+  width: 100%;
+  height: 52px;
+  border-radius: 11px;
+  border: 1px solid #c9d0c9;
+  background: #fff;
+  padding: 0 16px;
+}
+input::placeholder {
+  color: #7b8380;
+}
 #welcome h1 {
   font-size: clamp(40px, 4.1vw, 60px);
   line-height: 1.05;
@@ -183,6 +207,54 @@ p {
 }
 .secondary:hover {
   background: #e9efe9;
+}
+#logout-dialog {
+  width: min(92vw, var(--dialog-max-width));
+  padding: clamp(20px, 6vw, 32px) clamp(20px, 6vw, 32px) 12px;
+  border: 0;
+  border-radius: var(--dialog-radius);
+  background: var(--paper);
+  color: var(--text);
+  font-size: var(--dialog-font-size);
+  box-shadow: 0 20px 70px #122e3040;
+}
+#logout-dialog::backdrop {
+  background: #122e3070;
+}
+#logout-dialog h2 {
+  font-size: 32px;
+  letter-spacing: -1px;
+}
+#logout-dialog p {
+  margin-bottom: 20px;
+  font-size: inherit;
+}
+#logout-dialog .primary,
+#logout-dialog .secondary {
+  display: block;
+  text-align: left;
+  padding: 15px 16px;
+  font-size: 15px;
+  line-height: 1.35;
+}
+#logout-dialog span {
+  display: block;
+  margin-top: 5px;
+  font-size: 13px;
+  font-weight: 400;
+  color: #d7e9e6;
+}
+#logout-dialog .secondary span {
+  color: var(--muted);
+}
+#logout-cancel {
+  width: 100%;
+  min-height: 44px;
+  margin-top: 8px;
+  color: var(--ink);
+}
+#logout-cancel:hover {
+  text-decoration: underline;
 }
 .note,
 #notice {

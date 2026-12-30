@@ -1,67 +1,71 @@
-# Folio · Joy SSO
+# Joy 单点登录接入示例 · Folio
 
-Folio 在旅行手账首页只提供一个 **Sign in** 按钮。Joy 官方 SDK 在本页显示登录组件。应用使用 SQLite 保存手账、印章、身份绑定和本站会话。
+Folio 是一个旅行手账应用。这个示例展示如何在原有页面中接入 Joy 单点登录，复用已有账号，并允许用户在退出时决定下次是否重新选择账号。
 
-## 本机启动
+浏览器端使用 Joy 官方 SDK。应用后端使用 NestJS 和 SQLite，负责验证身份、关联手账和管理本站会话。本项目用于开发和测试，请使用独立的测试应用和测试账号。
 
-本项目使用 Node.js 24.24.0 和 pnpm 10.24.0。首次准备时，在仓库根目录执行以下 PowerShell 命令。已有 `.env` 时保留原文件。
+## 登录与退出
 
-```powershell
-fnm use 24.24.0
-if (!(Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
+在首页点击 **Sign in**。如果已有可用的登录状态，页面会打开相应的手账。需要用户操作时，SDK 会在当前页面显示登录框。实际可选的登录方式取决于应用配置和用户环境。
+
+| 登录 | 退出 |
+| --- | --- |
+| ![Folio 登录框](docs/images/sign-in-desktop.png) | ![Folio 退出选项](docs/images/sign-out-desktop.png) |
+| [查看窄屏登录界面](docs/images/sign-in-narrow.png) | [查看窄屏退出界面](docs/images/sign-out-narrow.png) |
+
+截图使用示例数据。窄屏视图由浏览器模拟。
+
+点击手账页的 **Sign out**，可以选择退出方式。两种方式都保留手账和账号绑定，只结束当前浏览器中的 Folio 会话，不影响 Joy、其他网站或 App 的登录状态。
+
+| 选项 | 下次访问 Folio 时 |
+| --- | --- |
+| **Sign out** · 普通退出 | 刷新不会自动恢复刚退出的登录。再次点击登录时，可能直接使用原账号。 |
+| **Sign out and choose an account next time** · 完整退出 | 需要主动点击登录并重新选择账号。取消选择后仍保持退出状态。 |
+
+完整退出需要当前环境支持 SSO3。未启用或无法确认兼容性时，菜单只提供普通退出。详见[启用完整退出](docs/integration.md#启用完整退出)。
+
+## 快速开始
+
+### 1. 准备环境
+
+使用 Node.js 24.24.0 和 pnpm 10.24.0。在仓库根目录安装依赖。
+
+```sh
 pnpm install --frozen-lockfile
 ```
 
-在 `.env` 填写服务端的 `JOY_CLIENT_SECRET`，保留已登记的 UAT 配置。密钥为空时仍可预览页面，点击登录会重新检查配置并提示暂不可用，后端不会发起授权或接受旧游客登录。不要把密钥写到示例文件、客户端或 Git。
+如只需查看实现和运行自动化测试，可以直接执行 `pnpm test`，无需提供 Joy 凭据。
 
-```powershell
+### 2. 配置测试应用
+
+将 [.env.example](.env.example) 复制为 `.env`。如已有配置文件，请保留原文件。模板中的域名和应用标识为占位值，请按应用登记信息替换。
+
+| 配置项 | 填写说明 |
+| --- | --- |
+| `APP_ORIGIN` | 浏览器访问 Folio 的完整来源，包含协议、域名和必要的端口，不带路径和末尾斜杠 |
+| `PORT` | 应用监听端口，默认 `3030` |
+| `JOY_CLIENT_ID` | Joy 分配的应用标识 |
+| `JOY_CLIENT_SECRET` | 应用密钥，仅通过服务端环境变量或本地 `.env` 提供 |
+| `JOY_ISSUER` | 当前环境的 Joy 发行方地址 |
+| `JOY_WEB_ORIGIN` | 同一环境的 Joy Web 来源，用于加载官方 SDK |
+| `JOY_REDIRECT_URI` | 已登记的完整回调地址，须与 `APP_ORIGIN` 同源，路径为 `/auth/joy/callback` |
+| `JOY_SCOPE` | 固定为 `openid` |
+| `JOY_SSO3_SDK_SHA256` | 可选，由 Folio 用于识别已核验的 SDK 版本。首次配置可留空 |
+
+请为已登记的站点配置 HTTPS 和受信任的证书。默认将该来源的请求转发至 `127.0.0.1:3030`。如使用已登记的 `localhost` 地址，可以直接访问对应端口。
+
+### 3. 自检并启动
+
+```sh
 pnpm sso:check
 pnpm dev
 ```
 
-自检会核对发现文档、应用启用状态、凭据、站点来源、精确回调、邮箱权限和 SDK 脚本。服务启动时预先核实登记信息，核实失败时下一次登录会重试。常规启动后修改配置需要重启服务。已在运行的实例不需要再启动第二个。
+自检会核对发行方、应用登记信息、回调地址、资料权限和 SDK。启动后，在浏览器中打开 `APP_ORIGIN` 指定的地址。使用测试账号完成一次登录，确认页面显示对应的手账。修改环境变量后请重启服务。
 
-在 [https://demo.test/](https://demo.test/) 打开首页。本站监听 `127.0.0.1:3030`。本机 HTTPS 代理监听 `127.0.0.3:443`，在用户目录下用 `node "$HOME\.demo-studio\folio-proxy.mjs"` 单独启动。更换机器时需自行准备域名解析、受信任的单域名证书及反向代理，保持原始 Host、Origin、查询参数、CSRF 请求头和全部 Folio Cookie，透传多条 Set-Cookie。关闭回调查询参数的访问日志。将 `demo.test` 加入系统和浏览器代理的直连列表。
+## 接入参考
 
-| 配置 | UAT 值 |
-| --- | --- |
-| 应用来源 | `https://demo.test` |
-| 回调 | `https://demo.test/auth/joy/callback` |
-| 发行方 | `https://joy-browser-api-uat.zhiqingresearch.com` |
-| SDK 来源 | `https://joy-browser-uat.zhiqingresearch.com` |
-| 授权范围 | `openid` |
-
-## 登录与数据
-
-- [前端](public/app.js) 只加载官方 `/sdk/joy-sso.js`，按 Folio 的配色、标志、标题和圆角设置 `theme`，由 SDK 决定可用渠道。SDK 会复制 CSRF 请求头，轮换后再用新令牌替换实例。
-- 首页首次可见时调用 `autoLogin()`。访客在 Joy App 登录后切回已打开的首页，页面会合并同一次返回的前台事件，再静默检查一次。前提是 App 已同步 WebView 中 Joy 登录所需的 Cookie。本站不接收原生令牌，已有本站会话优先。静默检查失败不会弹窗或轮询，点击 Sign in 仍调用 `login()`。
-- [本站接口](src/modules/auth/auth.controller.ts) 使用同源 Cookie，响应不缓存。刷新或登录后通过会话接口获取用户和印章。登录发起和回调均为 JSON，主页面不跳转。
-- [认证客户端](src/modules/joy/joy-client.ts) 核对固定端点、PKCE、签名、令牌声明、UserInfo 身份和授权状态。授权状态异常时不放行。对外只返回通用错误和请求编号。
-- [用户库](src/modules/auth/store.service.ts) 继续使用 `data/demo.sqlite`。首次启动会作废旧游客会话，保留历史用户和印章。容器运行时需沿用原数据卷。不要把同一份 SQLite 数据交给多个应用实例。
-- 已绑定的身份始终复用原账号。首次绑定只接受 Joy 核实的邮箱，在主邮箱和历史邮箱中按用户去重，唯一命中且可迁移才保留原 ID 和印章。多账号、已被绑定或受保护的记录停止处理。没有返回邮箱的已验证身份可创建独立的无邮箱手账，不继承游客数据。邮箱权限未开通时停止接入。
-- 关闭登录框会取消本站未完成的流程。退出只清理本站会话，保留绑定。独立的签名 Cookie 记录退出时间和登录轮次，有效期 365 天。旧轮次不会静默拉回，主动登录仍可用。清空浏览器站点数据将移除退出标记。
-
-## 已接入应用的回调优化提示词
-
-可将下面这段交给负责应用后端的 AI。仅更新在线 SDK 不会改变应用后端的请求顺序。
-
-> 参照 [JoyClient](src/modules/joy/joy-client.ts) 优化本站 `/auth/joy/callback`。保留前端接口与登录行为。复用 HTTP 连接和按发行方隔离、支持轮换的 JWKS 验签器，凭据和用户数据只在本次请求内使用。核实发现文档与应用配置后，在后台预取公钥。预取失败由正常验签流程重试，验签失败立即停止。
->
-> 每次回调校验并消费 state，校验 iss 后用 PKCE 换码一次。完整验证 ID Token 的签名、发行方、受众、有效期、nonce 和 sub 后，并行读取 UserInfo 与授权状态。仅当两项均成功、sub 一致、active 严格为 true 且会话版本和退出规则允许，才在事务内匹配账号并建立会话。保留 SDK 随后的本站会话复查。用模拟延迟对比首次和后续回调，测试错误签名、超时、撤权和并发退出。排查只记录步骤、耗时和请求编号。
-
-## 本站请求
-
-| 方法 | 路径 | 用途 |
-| --- | --- | --- |
-| GET | `/example/config` | 公开配置、是否已配置密钥和当前 CSRF 值 |
-| GET | `/auth/joy/session` | 复核授权，返回 authenticated 和可选的 user |
-| GET | `/login/joy?sdk=1` | 获取授权地址，静默时附加 `&silent=1` |
-| GET | `/auth/joy/callback` | 同一浏览器核销 state 并换码，失败返回 SIGN_IN_FAILED 和 requestId |
-| POST | `/auth/joy/cancel` | 使未完成的授权失效，校验来源和 CSRF |
-| POST | `/logout` | SDK 退出，校验来源和 CSRF，成功返回 204 |
-
-## 验证
-
-`pnpm test` 构建后用内存数据库和临时密钥测试账号匹配、并发、回调校验、撤权、取消及退出。测试不会访问真实用户。运行 `pnpm lint` 检查源码。
-
-配置凭据后，使用授权的测试账号验证页内登录、刷新保持登录、退出后刷新、重新手动登录和撤权。登录已有可迁移账号时核对原用户编号和印章。浏览器限制第三方 Cookie 时，静默登录可能不可用，用户仍可手动登录。排查时只提供请求编号，不分享验证码、Cookie、回调网址、密钥或令牌。
+- [接口、账号规则和验证步骤](docs/integration.md)
+- [页面与 SDK 初始化](public/app.js) · [界面主题](public/styles.css)
+- [会话接口](src/modules/auth/auth.controller.ts) · [登录与退出逻辑](src/modules/auth/auth.service.ts)
+- [Joy 身份验证](src/modules/joy/joy-client.ts) · [账号绑定与存储](src/modules/auth/store.service.ts)

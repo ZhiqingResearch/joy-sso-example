@@ -9,6 +9,7 @@ type JoyDocument = Record<string, unknown>
 
 export interface VerifiedLogin extends JoyProfile {
   sub: string
+  isAccountSelected: boolean
   grant: string
   loginId: string | null
   loginTime: number | null
@@ -23,10 +24,37 @@ const ROUTES: Record<Endpoint, string> = {
   userinfo_endpoint: '/api/auth/oauth2/userinfo',
 }
 
+const PROFILE_FIELDS = ['email', 'name', 'picture', 'locale']
+const SOCIAL_FIELDS = ['provider_user_id', 'username', 'display_name', 'email', 'phone_number', 'picture']
+const HANDLE = /^[A-Za-z0-9_-]{43}$/
+
+function hasSameFields(value: unknown, expected: string[]) {
+  return (
+    Array.isArray(value) &&
+    value.length === expected.length &&
+    expected.every((field) => value.includes(field))
+  )
+}
+
+function readTelegramPhone(value: unknown) {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    !('provider' in value) ||
+    value.provider !== 'telegram' ||
+    !('phone_number' in value) ||
+    typeof value.phone_number !== 'string'
+  )
+    return
+  const phone = value.phone_number.trim()
+  return /^\+?[0-9][0-9 ().-]{3,30}[0-9]$/.test(phone) ? phone : undefined
+}
+
 @Injectable()
 export class JoyClient {
   private registration?: Promise<string | undefined>
   private verifiedUntil = 0
+  private retryAfter = 0
   private readonly jwks
   private keyWarmup?: Promise<void>
 
@@ -71,9 +99,27 @@ export class JoyClient {
     })
     const data: JoyDocument | null = await response.json().catch(() => null)
     const ref = safeReference(response.headers.get('X-Request-Id')) ?? safeReference(data?.requestId)
-    if (step === 'CHECK' && response.status === 400) throw new LoginError('ORIGIN_MISMATCH', ref)
+    if (step === 'CHECK' && response.status === 429) {
+      const raw = response.headers.get('retry-after') ?? ''
+      this.retryAfter = /^\d+$/.test(raw)
+        ? Date.now() + Number(raw) * 1000
+        : Date.parse(raw) || Date.now() + 60000
+      throw new LoginError('RATE_LIMITED', ref)
+    }
+    if (step === 'CHECK' && response.status === 400) {
+      const issue = data?.error ?? data?.errorCode ?? data?.code
+      if (issue === 'ORIGIN_MISMATCH' || issue === 'REDIRECT_URI_MISMATCH')
+        throw new LoginError(issue, ref)
+      throw new LoginError('INVALID_REQUEST', ref)
+    }
     if (post && response.status === 401) throw new LoginError('INVALID_CLIENT', ref)
-    if (response.status !== 200 || !data || typeof data !== 'object' || Array.isArray(data))
+    if (
+      response.status !== 200 ||
+      !response.headers.get('content-type')?.toLowerCase().startsWith('application/json') ||
+      !data ||
+      typeof data !== 'object' ||
+      Array.isArray(data)
+    )
       throw new LoginError(step, ref)
     return { data, ref }
   }
@@ -98,12 +144,16 @@ export class JoyClient {
       data.redirect_uri !== callback
     )
       throw new LoginError('CHECK', ref)
-    if (!Array.isArray(data.profile_fields) || !data.profile_fields.includes('email'))
+    if (
+      !hasSameFields(data.profile_fields, PROFILE_FIELDS) ||
+      !hasSameFields(data.social_fields, SOCIAL_FIELDS)
+    )
       throw new LoginError('POLICY', ref)
     return ref
   }
 
   verifySetup() {
+    if (Date.now() < this.retryAfter) return Promise.reject(new LoginError('RATE_LIMITED'))
     if (Date.now() >= this.verifiedUntil && !this.registration) {
       this.registration = this._validateClient()
         .then((reference) => {
@@ -128,8 +178,8 @@ export class JoyClient {
     const target = new URL(this._url('authorization_endpoint'))
     target.search = new URLSearchParams({
       response_type: 'code',
-      client_id: this.config.joy.clientId,
-      redirect_uri: this.config.callback,
+      client_id: attempt.clientId,
+      redirect_uri: attempt.redirectUri,
       scope: 'openid',
       state: attempt.state,
       nonce: attempt.nonce,
@@ -141,6 +191,7 @@ export class JoyClient {
   }
 
   async verifyGrant(grant: string) {
+    if (!HANDLE.test(grant)) throw new LoginError('STATUS')
     const { data, ref } = await this._read(this.config.joy.issuer + '/api/auth/sso/status', 'STATUS', {
       joy_session: grant,
     })
@@ -151,12 +202,19 @@ export class JoyClient {
   async redeem(attempt: SignIn, code: string): Promise<VerifiedLogin> {
     await this.verifySetup()
     const { clientId, issuer } = this.config.joy
+    if (
+      attempt.clientId !== clientId ||
+      attempt.redirectUri !== this.config.callback ||
+      attempt.deadline <= Date.now()
+    )
+      throw new LoginError('CALLBACK')
     const form = new URLSearchParams({
       code,
       grant_type: 'authorization_code',
-      redirect_uri: this.config.callback,
+      redirect_uri: attempt.redirectUri,
       code_verifier: attempt.verifier,
     })
+    const exchangedAt = Date.now()
     const { data, ref } = await this._read(this._url('token_endpoint'), 'GRANT', form)
     const { id_token, access_token, joy_session, joy_login_id, joy_login_at } = data
     if (
@@ -164,9 +222,15 @@ export class JoyClient {
       typeof access_token !== 'string' ||
       !access_token.trim() ||
       typeof joy_session !== 'string' ||
-      !joy_session.trim()
+      !HANDLE.test(joy_session) ||
+      data.token_type !== 'Bearer' ||
+      typeof data.expires_in !== 'number' ||
+      !Number.isSafeInteger(data.expires_in) ||
+      data.expires_in <= 0 ||
+      data.expires_in > 300
     )
       throw new LoginError('GRANT', ref)
+    const accessDeadline = exchangedAt + data.expires_in * 1000
     // The token exchange overlaps a pending key fetch. Let it settle before
     // verification so even an in-flight warmup failure can be retried.
     await this.keyWarmup
@@ -182,6 +246,14 @@ export class JoyClient {
     if (
       typeof payload.sub !== 'string' ||
       !payload.sub.trim() ||
+      typeof payload.iat !== 'number' ||
+      typeof payload.exp !== 'number' ||
+      !Number.isSafeInteger(payload.iat) ||
+      !Number.isSafeInteger(payload.exp) ||
+      payload.iat > Date.now() / 1000 ||
+      payload.exp <= payload.iat ||
+      payload.exp - payload.iat > 300 ||
+      accessDeadline <= Date.now() ||
       payload.nonce !== attempt.nonce ||
       (payload.azp !== undefined && payload.azp !== clientId) ||
       (Array.isArray(payload.aud) && payload.aud.length > 1 && !payload.azp)
@@ -192,29 +264,23 @@ export class JoyClient {
       this.verifyGrant(joy_session),
     ])
     if (!isActive) throw new LoginError('REVOKED', ref)
+    if (Date.now() >= Math.min(accessDeadline, payload.exp * 1000)) throw new LoginError('GRANT', ref)
     if (info.data.sub !== payload.sub) throw new LoginError('PROFILE', info.ref)
-    const { email, email_verified, name, phone_number, phone_number_verified } = info.data
+    const { email, email_verified, name, social_account } = info.data
     if (
       email !== undefined &&
       (email_verified !== true || typeof email !== 'string' || email.length > 254 || !isEmail(email))
     )
       throw new LoginError('PROFILE', info.ref)
     const nickname = typeof name === 'string' ? name.trim() : ''
-    // Phone is optional. Only display an explicitly verified OIDC phone claim.
-    const phoneNumber = typeof phone_number === 'string' ? phone_number.trim() : ''
     return {
       sub: payload.sub,
+      isAccountSelected: data.joy_account_selected === true,
       grant: joy_session,
       email: email?.toLowerCase(),
       nickname: nickname && nickname.length <= 128 && !nickname.includes('@') ? nickname : undefined,
-      phoneNumber:
-        phone_number_verified === true && /^\+?[0-9][0-9 ().-]{3,30}[0-9]$/.test(phoneNumber)
-          ? phoneNumber
-          : undefined,
-      loginId:
-        typeof joy_login_id === 'string' && /^[a-zA-Z0-9_-]{43}$/.test(joy_login_id)
-          ? joy_login_id
-          : null,
+      telegramPhone: readTelegramPhone(social_account),
+      loginId: typeof joy_login_id === 'string' && HANDLE.test(joy_login_id) ? joy_login_id : null,
       loginTime:
         typeof joy_login_at === 'number' &&
         Number.isSafeInteger(joy_login_at) &&

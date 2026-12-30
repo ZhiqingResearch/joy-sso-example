@@ -18,8 +18,11 @@ export class Settings {
   readonly joy: { clientId: string; issuer: string; webOrigin: string }
   readonly callback: string
   readonly secret: string
+  readonly sso3SdkHash?: string
 
   constructor(env: NodeJS.ProcessEnv) {
+    if (env.NODE_ENV === 'production' || (env.APP_MODE && env.APP_MODE !== 'demo'))
+      throw Error('Folio is a demonstration application. Use a non-production environment.')
     this.port = Number(env.PORT ?? 3030)
     if (!Number.isInteger(this.port) || this.port < 1 || this.port > 65535) throw Error('Invalid PORT')
     this.database = resolve('data', 'demo.sqlite')
@@ -34,6 +37,8 @@ export class Settings {
     this.callback = env.JOY_REDIRECT_URI ?? ''
     if (this.callback !== this.origin + '/auth/joy/callback') throw Error('Check JOY_REDIRECT_URI')
     this.secret = env.JOY_CLIENT_SECRET ?? ''
+    const hash = env.JOY_SSO3_SDK_SHA256
+    if (this.secret && hash && /^[a-f0-9]{64}$/.test(hash)) this.sso3SdkHash = hash
     if (this.secret !== this.secret.trim()) throw Error('Check JOY_CLIENT_SECRET')
   }
 }
