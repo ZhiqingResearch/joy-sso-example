@@ -3,7 +3,7 @@ import { LoginError } from '../../common/diagnostics.js'
 import { Settings } from '../../config/settings.js'
 import { JoyClient, type VerifiedLogin } from '../joy/joy-client.js'
 import { StoreService } from './store.service.js'
-import { type Logout, digest, randomId } from './types.js'
+import { type Logout, randomId } from './types.js'
 
 function mayRestore(identity: VerifiedLogin, marker: Logout | null | undefined) {
   const { loginId, loginTime } = identity
@@ -25,7 +25,7 @@ export class AuthService {
     let token: string | undefined
     if (!browser) {
       token = randomId()
-      browser = this.store.newBrowser(digest(token), marker)
+      browser = this.store.newBrowser(this.store.browserKey(token), marker)
     }
     return {
       token,
@@ -36,7 +36,6 @@ export class AuthService {
       data: {
         ...this.config.joy,
         enabled: Boolean(this.config.secret),
-        sso3SdkHash: this.config.sso3SdkHash,
         csrf: browser.csrf,
         guest: browser.guestId && !browser.auth ? this.store.activeGuest(browser.guestId) : undefined,
       },

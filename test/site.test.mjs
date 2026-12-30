@@ -24,6 +24,8 @@ const auth = 'Basic ' + Buffer.from(env.JOY_CLIENT_ID + ':' + env.JOY_CLIENT_SEC
 
 async function fixture(t, overrides = {}) {
   const cfg = new Settings({ ...env, ...overrides })
+  const origin = cfg.origin
+  const host = new URL(origin).host
   cfg.database = ':memory:'
   const idp = {
     email: 'traveler@example.test',
@@ -63,14 +65,14 @@ async function fixture(t, overrides = {}) {
             jwks_uri: endpoint + '/api/auth/jwks',
           })
         case '/api/auth/sso/check':
-          assert.deepEqual(JSON.parse(init.body), { origin, redirect_uri: env.JOY_REDIRECT_URI })
+          assert.deepEqual(JSON.parse(init.body), { origin, redirect_uri: cfg.callback })
           return Response.json(
             {
               issuer: endpoint,
               client_id: env.JOY_CLIENT_ID,
               origin,
               web_origin: env.JOY_WEB_ORIGIN,
-              redirect_uri: env.JOY_REDIRECT_URI,
+              redirect_uri: cfg.callback,
               profile_fields: idp.fields,
               social_fields: idp.socialFields,
               requestId: 'mock-reference-123',
@@ -89,7 +91,7 @@ async function fixture(t, overrides = {}) {
           const start = requests.get(values.get('code'))
           assert(start)
           assert.equal(values.get('grant_type'), 'authorization_code')
-          assert.equal(values.get('redirect_uri'), env.JOY_REDIRECT_URI)
+          assert.equal(values.get('redirect_uri'), cfg.callback)
           assert.equal(digest(values.get('code_verifier')), start.get('code_challenge'))
           const now = Math.floor(Date.now() / 1000)
           const signed = await new SignJWT({
@@ -157,7 +159,7 @@ async function fixture(t, overrides = {}) {
             path,
             method,
             headers: {
-              host: 'folio.example.com',
+              host,
               cookie: Array.from(cookies, ([name, value]) => name + '=' + value).join('; '),
               'sec-fetch-site': 'same-origin',
               ...(method === 'POST' ? { origin, 'x-csrf-token': csrf } : {}),
@@ -194,7 +196,7 @@ async function fixture(t, overrides = {}) {
       assert.equal(url.origin + url.pathname, endpoint + '/api/auth/oauth2/authorize')
       const q = url.searchParams
       assert.equal(q.size, 9)
-      assert.equal(q.get('redirect_uri'), env.JOY_REDIRECT_URI)
+      assert.equal(q.get('redirect_uri'), cfg.callback)
       assert.equal(q.get('client_id'), env.JOY_CLIENT_ID)
       assert.equal(q.get('code_challenge_method'), 'S256')
       assert.equal(q.get('prompt'), 'none')
@@ -241,6 +243,30 @@ test('SSO home, hidden guest flow, no secret in the browser, origin and CSRF enf
   assert.equal((await send('/login/joy?sdk=1', 'GET', { 'sec-fetch-site': 'cross-site' })).status, 403)
   assert.equal((await send('/login/joy?sdk=1&sdk=1')).status, 400)
   assert.equal((await send('/login/joy?sdk=1&silent=0')).status, 400)
+})
+
+test('LAN sign-in uses the registered IP, port and callback and keeps its own session', async (t) => {
+  const lan = 'http://192.168.1.20:3030'
+  const options = { APP_ORIGIN: lan, JOY_REDIRECT_URI: lan + '/auth/joy/callback' }
+  assert.equal(new Settings({ ...env, ...options }).lanAddress, '192.168.1.20')
+  assert.throws(() => new Settings({ ...env, ...options, PORT: '3031' }))
+  assert.throws(() => new Settings({ ...env, ...options, JOY_ISSUER: lan }))
+  for (const invalid of ['http://0.0.0.0:3030', 'http://203.0.113.8:3030', 'http://192.168.1.20']) {
+    assert.throws(
+      () =>
+        new Settings({ ...env, APP_ORIGIN: invalid, JOY_REDIRECT_URI: invalid + '/auth/joy/callback' }),
+    )
+  }
+  const { initial, send, cookies, db, signIn, session, completeLogout } = await fixture(t, options)
+  assert.match(initial.headers['set-cookie'][0], /^folio-.+HttpOnly; SameSite=Lax/)
+  assert.equal((await send('/example/config', 'GET', { host: 'folio.example.com' })).status, 403)
+  assert.equal((await send('/logout', 'POST', { origin })).status, 403)
+  assert.equal((await signIn()).data.authenticated, true)
+  assert.equal((await session()).authenticated, true)
+  const token = cookies.values().next().value
+  assert.equal(db.prepare('SELECT key FROM browsers WHERE key=?').get(digest(token)), undefined)
+  assert.equal((await completeLogout()).status, 204)
+  assert.deepEqual(await session(), { authenticated: false, selectAccount: true })
 })
 
 test('home warms public SDK resources and reuses one setup check without authorizing', async (t) => {
@@ -540,18 +566,6 @@ test('local logout rotates credentials and blocks old or malformed rounds even a
 
 const selectionRequired = { authenticated: false, selectAccount: true }
 const modeHeader = 'x-joy-logout-mode'
-
-test('the site publishes only a configured public SSO3 fingerprint', async (t) => {
-  const pin = 'ab'.repeat(32)
-  const { initial } = await fixture(t, { JOY_SSO3_SDK_SHA256: pin })
-  assert.equal(initial.data.sso3SdkHash, pin)
-  assert.equal(new Settings(env).sso3SdkHash, undefined)
-  assert.equal(new Settings({ ...env, JOY_SSO3_SDK_SHA256: 'yes' }).sso3SdkHash, undefined)
-  assert.equal(
-    new Settings({ ...env, JOY_CLIENT_SECRET: '', JOY_SSO3_SDK_SHA256: pin }).sso3SdkHash,
-    undefined,
-  )
-})
 
 test('a valid proof must belong to the current complete logout marker and browser', async (t) => {
   const { send, session, start, completeLogout, cookies, config, idp, db } = await fixture(t)

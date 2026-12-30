@@ -22,7 +22,7 @@ Folio 是一个旅行手账应用。这个示例展示如何在原有页面中�
 | **Sign out** · 普通退出 | 刷新不会自动恢复刚退出的登录。再次点击登录时，可能直接使用原账号。 |
 | **Sign out and choose an account next time** · 完整退出 | 需要主动点击登录并重新选择账号。取消选择后仍保持退出状态。 |
 
-完整退出需要当前环境支持 SSO3。未启用或无法确认兼容性时，菜单只提供普通退出。详见[启用完整退出](docs/integration.md#启用完整退出)。
+示例默认提供两种退出方式。完整退出需要 Joy 服务端和 SDK 支持 SSO3。接入前请核对[退出与账号选择](docs/integration.md#退出与账号选择)。
 
 ## 快速开始
 
@@ -50,9 +50,10 @@ pnpm install --frozen-lockfile
 | `JOY_WEB_ORIGIN` | 同一环境的 Joy Web 来源，用于加载官方 SDK |
 | `JOY_REDIRECT_URI` | 已登记的完整回调地址，须与 `APP_ORIGIN` 同源，路径为 `/auth/joy/callback` |
 | `JOY_SCOPE` | 固定为 `openid` |
-| `JOY_SSO3_SDK_SHA256` | 可选，由 Folio 用于识别已核验的 SDK 版本。首次配置可留空 |
 
 请为已登记的站点配置 HTTPS 和受信任的证书。默认将该来源的请求转发至 `127.0.0.1:3030`。如使用已登记的 `localhost` 地址，可以直接访问对应端口。
+
+在受信任的局域网内联调时，如 Joy 测试环境允许 HTTP，可将 `APP_ORIGIN` 设为本机的私有 IPv4 地址和端口，例如 `http://192.168.1.20:3030`。请在 Joy 登记该来源和对应的 `/auth/joy/callback` 地址，并同步更新 `JOY_REDIRECT_URI`。应用只监听指定的网卡地址，端口须与 `PORT` 一致。HTTP 传输未加密，请仅使用测试账号。
 
 ### 3. 自检并启动
 

@@ -81,6 +81,11 @@ export class StoreService implements OnModuleDestroy {
     }
   }
 
+  browserKey(token: string) {
+    // LAN sessions share the account database but belong to their registered origin.
+    return digest(this.settings.lanAddress ? this.settings.origin + '\0' + token : token)
+  }
+
   readBrowser(key: string): BrowserState | undefined {
     const row = this.db.prepare('SELECT data FROM browsers WHERE key=? AND until>?').get(key, Date.now())
     return row ? (JSON.parse(String(row.data)) as BrowserState) : undefined
@@ -110,7 +115,11 @@ export class StoreService implements OnModuleDestroy {
   replaceBrowser(key: string, browser: BrowserState) {
     const token = randomId()
     this.db.prepare('DELETE FROM browsers WHERE key = ?').run(key)
-    this.saveBrowser(digest(token), { ...browser, version: browser.version + 1, csrf: randomId() })
+    this.saveBrowser(this.browserKey(token), {
+      ...browser,
+      version: browser.version + 1,
+      csrf: randomId(),
+    })
     return token
   }
 

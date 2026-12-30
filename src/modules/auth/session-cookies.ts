@@ -52,7 +52,7 @@ export class SessionCookies {
   read(req: SiteRequest) {
     const cookies = parse(req.headers.cookie ?? '')
     const token = cookies[this.name]
-    req.browserKey = token ? digest(token) : ''
+    req.browserKey = token ? this.store.browserKey(token) : ''
     req.marker = this._decode(cookies[this.markerName])
   }
 

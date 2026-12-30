@@ -1,7 +1,6 @@
 import { Settings } from './config/settings.js'
 import { JoyClient } from './modules/joy/joy-client.js'
 import { LoginError } from './common/diagnostics.js'
-import { findSdkFingerprint } from './modules/joy/sdk-check.js'
 
 try {
   const config = new Settings(process.env)
@@ -21,16 +20,6 @@ try {
     console.log(
       'SDK available with login button support. Complete a browser sign-in to verify the callback.',
     )
-    const fingerprint = findSdkFingerprint(script)
-    if (fingerprint) console.log('SDK initialization function SHA-256', fingerprint)
-    if (!config.sso3SdkHash) {
-      console.log('Ordinary sign-out enabled. Verify SSO3 support before enabling account selection.')
-    } else if (fingerprint !== config.sso3SdkHash) {
-      console.error('The configured SDK fingerprint could not be confirmed. Check the SDK version.')
-      process.exitCode = 1
-    } else {
-      console.log('SDK fingerprint matched. Verify account selection with a test account.')
-    }
   }
 } catch (error) {
   if (error instanceof LoginError) console.error('Check failed', error.reason, error.reference ?? '')

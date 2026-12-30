@@ -126,18 +126,6 @@ function readCsrf(config) {
   return headers
 }
 
-// Joy has no public SDK version property. An older script may accept the same
-// arguments but silently perform ordinary logout. Check the loaded build.
-async function supportsCompleteLogout(api, expectedHash) {
-  if (!expectedHash) return false
-  const source = Function.prototype.toString.call(api.init)
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(source))
-  return (
-    Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('') ===
-    expectedHash
-  )
-}
-
 async function initialize() {
   const config = await getJson('/example/config')
   if (!config.enabled) throw Error('Login unavailable')
@@ -169,9 +157,6 @@ async function initialize() {
         showFailure(error)
     },
   })
-  const isVerified = await supportsCompleteLogout(api, config.sso3SdkHash).catch(() => false)
-  completeLogoutButton.hidden = !isVerified
-  if (isVerified) completeLogoutButton.onclick = () => signOut('complete')
   notice.textContent = ''
 }
 
@@ -232,6 +217,7 @@ leave.onclick = () => {
 }
 byId('logout-cancel').onclick = () => logoutDialog.close()
 logoutButton.onclick = () => signOut('normal')
+completeLogoutButton.onclick = () => signOut('complete')
 
 async function signOut(mode) {
   if (!isSignedIn || isSigningOut) return
@@ -242,20 +228,22 @@ async function signOut(mode) {
   sessionRequest = undefined
   leave.disabled = true
   notice.textContent = ''
+  let session
   try {
     // Authentication and other tabs may have rotated both the session and CSRF.
-    const config = await getJson('/example/config')
-    if (mode === 'complete' && !(await supportsCompleteLogout(window.JoySSO, config.sso3SdkHash))) {
-      completeLogoutButton.hidden = true
-      throw new Error('Unverified SDK')
-    }
-    readCsrf(config)
+    readCsrf(await getJson('/example/config'))
     const ok = mode === 'complete' ? await sdk.logout({ mode: 'complete' }) : await sdk.logout()
     if (ok !== true) throw new Error('Unconfirmed sign-out')
+    if (mode === 'complete') {
+      // An older cached SDK may ignore the mode and perform an ordinary sign-out.
+      session = await getJson('/auth/joy/session')
+      if (session.authenticated !== false || session.selectAccount !== true)
+        throw new Error('Account selection not confirmed')
+    }
     present(false)
   } catch {
     // The server may have rotated the session even if the confirmation was lost.
-    const session = await getJson('/auth/joy/session').catch(() => null)
+    session ??= await getJson('/auth/joy/session').catch(() => null)
     if (session?.authenticated === true) present(true, session.user)
     else if (session?.authenticated === false) present(false)
     notice.textContent = 'Could not confirm sign-out. Please try again.'
