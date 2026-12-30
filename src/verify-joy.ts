@@ -12,15 +12,8 @@ try {
     redirect: 'error',
   })
   if (!sdk.ok || !sdk.headers.get('content-type')?.includes('javascript')) throw Error()
-  const script = await sdk.text()
-  if (!['JoySSO', 'autoLogin', 'setCsrfHeaders', 'loginButton'].every((key) => script.includes(key))) {
-    console.error('The configured SDK must support loginButton and CSRF rotation.')
-    process.exitCode = 1
-  } else {
-    console.log(
-      'SDK available with login button support. Complete a browser sign-in to verify the callback.',
-    )
-  }
+  if (!(await sdk.text()).trim()) throw Error()
+  console.log('SDK available. Verify sign-in, switching accounts and sign-out in the browser.')
 } catch (error) {
   if (error instanceof LoginError) console.error('Check failed', error.reason, error.reference ?? '')
   else

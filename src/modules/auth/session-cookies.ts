@@ -39,14 +39,15 @@ export class SessionCookies {
 
   private _decode(raw: string | undefined): Logout | null | undefined {
     if (raw === undefined) return undefined
-    const parts = /^(\d{1,16})\.([\w-]{43}|-)(?:\.([\w-]{43}))?\.([\w-]{43})$/.exec(raw)
+    // Older signed cookies contain an extra field. Keep only the logout time and login round.
+    const parts = /^(\d{1,16})\.([\w-]{43}|-)(?:\.[\w-]{43})?\.([\w-]{43})$/.exec(raw)
     if (!parts) return null
-    const [, at, id, selectionId, signature] = parts
+    const [, at, id, signature] = parts
     const time = Number(at)
     if (!signature || !id || !Number.isSafeInteger(time) || time <= 0 || time > Date.now()) return null
     const expected = this._mac(raw.slice(0, raw.lastIndexOf('.')))
     if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null
-    return { time, loginId: id === '-' ? null : id, selectionId }
+    return { time, loginId: id === '-' ? null : id }
   }
 
   read(req: SiteRequest) {
@@ -59,9 +60,7 @@ export class SessionCookies {
   write(res: Response, token: string | undefined, logout?: Logout | null) {
     if (token) res.append('Set-Cookie', serialize(this.name, token, this.options))
     if (logout === undefined) return
-    const payload = logout
-      ? logout.time + '.' + (logout.loginId ?? '-') + (logout.selectionId ? '.' + logout.selectionId : '')
-      : ''
+    const payload = logout ? logout.time + '.' + (logout.loginId ?? '-') : ''
     const value = payload ? payload + '.' + this._mac(payload) : ''
     res.append(
       'Set-Cookie',

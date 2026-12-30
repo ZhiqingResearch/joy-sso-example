@@ -43,6 +43,7 @@ async function fixture(t, overrides = {}) {
     status: 200,
   }
   const requests = new Map()
+  const grants = new Set()
   const failures = []
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (idp.statusTimeout && String(url).endsWith('/api/auth/sso/status'))
@@ -105,6 +106,7 @@ async function fixture(t, overrides = {}) {
           })
             .setProtectedHeader({ alg: 'RS256', kid: 'local' })
             .sign(idp.otherKey ?? keys.privateKey)
+          grants.add(idp.grant)
           return Response.json({
             access_token: idp.access,
             id_token: signed,
@@ -127,9 +129,12 @@ async function fixture(t, overrides = {}) {
             social_account: idp.social,
           })
         case '/api/auth/sso/status':
-          assert.deepEqual(JSON.parse(init.body), { joy_session: idp.grant })
+          assert.ok(grants.has(JSON.parse(init.body).joy_session))
           await idp.onCheck?.()
-          return Response.json({ active: idp.isActive }, { status: idp.status })
+          return Response.json(
+            { active: idp.revokedGrant === JSON.parse(init.body).joy_session ? false : idp.isActive },
+            { status: idp.status },
+          )
         default:
           throw Error('Unexpected request')
       }
@@ -150,12 +155,13 @@ async function fixture(t, overrides = {}) {
   function visitor() {
     const cookies = new Map()
     let csrf = ''
-    function send(path, method = 'GET', headers = {}, body) {
+    function send(path, method = 'GET', headers = {}, body, signal) {
       return new Promise((resolve, reject) => {
         const req = request(
           {
             hostname: '127.0.0.1',
             port,
+            signal,
             path,
             method,
             headers: {
@@ -189,8 +195,8 @@ async function fixture(t, overrides = {}) {
         req.end(body && JSON.stringify(body))
       })
     }
-    async function start(silent = false) {
-      const result = await send('/login/joy?sdk=1' + (silent ? '&silent=1' : ''))
+    async function start(silent = false, isSwitch = false) {
+      const result = await send('/login/joy?sdk=1' + (isSwitch ? '&switch=1' : silent ? '&silent=1' : ''))
       assert.equal(result.status, 200)
       const url = new URL(result.data.authorizationUrl)
       assert.equal(url.origin + url.pathname, endpoint + '/api/auth/oauth2/authorize')
@@ -214,15 +220,13 @@ async function fixture(t, overrides = {}) {
       await config()
       return send('/logout', 'POST')
     }
-    const completeLogout = async () => {
-      await config()
-      return send('/logout', 'POST', {}, { mode: 'complete' })
-    }
-    return { cookies, send, start, signIn, logout, completeLogout, config, session }
+    const startSwitch = () => start(false, true)
+    const switchAccount = async () => send(await startSwitch())
+    return { cookies, send, start, signIn, logout, startSwitch, switchAccount, config, session }
   }
   const first = visitor()
   const initial = await first.config()
-  return { ...first, initial, idp, db, visitor }
+  return { ...first, initial, idp, db, visitor, server: app.getHttpServer() }
 }
 
 test('SSO home, hidden guest flow, no secret in the browser, origin and CSRF enforced', async (t) => {
@@ -257,7 +261,10 @@ test('LAN sign-in uses the registered IP, port and callback and keeps its own se
         new Settings({ ...env, APP_ORIGIN: invalid, JOY_REDIRECT_URI: invalid + '/auth/joy/callback' }),
     )
   }
-  const { initial, send, cookies, db, signIn, session, completeLogout } = await fixture(t, options)
+  const { initial, send, cookies, db, signIn, session, logout, switchAccount, idp } = await fixture(
+    t,
+    options,
+  )
   assert.match(initial.headers['set-cookie'][0], /^folio-.+HttpOnly; SameSite=Lax/)
   assert.equal((await send('/example/config', 'GET', { host: 'folio.example.com' })).status, 403)
   assert.equal((await send('/logout', 'POST', { origin })).status, 403)
@@ -265,8 +272,10 @@ test('LAN sign-in uses the registered IP, port and callback and keeps its own se
   assert.equal((await session()).authenticated, true)
   const token = cookies.values().next().value
   assert.equal(db.prepare('SELECT key FROM browsers WHERE key=?').get(digest(token)), undefined)
-  assert.equal((await completeLogout()).status, 204)
-  assert.deepEqual(await session(), { authenticated: false, selectAccount: true })
+  idp.token = { joy_account_selected: true }
+  assert.equal((await switchAccount()).data.authenticated, true)
+  assert.equal((await logout()).status, 204)
+  assert.deepEqual(await session(), { authenticated: false })
 })
 
 test('home warms public SDK resources and reuses one setup check without authorizing', async (t) => {
@@ -380,7 +389,7 @@ test('verified email cannot claim a guest, existing session and Joy binding win'
   assert.notEqual(account.user.id, 42)
   assert.equal(account.user.stamps, 0)
   assert.equal(db.prepare('SELECT eligible FROM users WHERE id=?').get(account.user.id).eligible, 0)
-  assert.deepEqual((await send('/login/joy?sdk=1')).data, { authenticated: true })
+  assert.ok((await send('/login/joy?sdk=1')).data.authorizationUrl)
   assert.notEqual((await config()).data.csrf, initial.data.csrf)
   await logout()
   idp.email = 'traveler@example.test'
@@ -539,6 +548,78 @@ test('revocation clears the session, status outages deny access without creating
   assert.equal((await session()).authenticated, false)
 })
 
+test('refresh after logout silently consumes only the old round and preserves a manual login in another tab', async (t) => {
+  const { signIn, session, logout, config, start, send, cookies, idp, db } = await fixture(t)
+  await signIn()
+  const signedIn = await session()
+  assert.equal(signedIn.authenticated, true)
+  await logout()
+  const marker = [...cookies.keys()].find((name) => name.endsWith('-logout'))
+  assert.ok(marker)
+  const afterLogout = new Map(cookies)
+  const before = db.prepare('SELECT * FROM browsers').get()
+  const manual = await start()
+  await config()
+  const silent = await start(true)
+  const calls = idp.tokenCalls
+  const result = await send(silent)
+  assert.equal(result.status, 200)
+  assert.deepEqual(result.data, { authenticated: false })
+  assert.equal(result.headers['x-request-id'], undefined)
+  assert.equal(result.headers['set-cookie'], undefined)
+  assert.equal(idp.tokenCalls, calls + 1)
+  assert.deepEqual(cookies, afterLogout)
+  assert.deepEqual(db.prepare('SELECT * FROM browsers').get(), before)
+  assert.deepEqual(await session(), { authenticated: false })
+  assert.equal(db.prepare('SELECT count(*) n FROM pending_signins').get().n, 1)
+  assert.equal((await send(silent)).data.error, 'SIGN_IN_FAILED')
+  assert.equal(idp.tokenCalls, calls + 1)
+  assert.deepEqual((await send(manual)).data, { authenticated: true })
+  assert.equal(idp.tokenCalls, calls + 2)
+  assert.equal(cookies.has(marker), false)
+  assert.deepEqual(await session(), signedIn)
+})
+
+test('old rounds do not hide signature, identity, grant or state errors', async (t) => {
+  const { signIn, logout, config, start, send, cookies, idp, session } = await fixture(t)
+  await signIn()
+  await logout()
+  await config()
+  const before = new Map(cookies)
+  for (const invalid of [
+    { claims: { nonce: 'wrong' } },
+    { profileSub: 'wrong' },
+    { isActive: false },
+    { token: { access_token: '' } },
+    { statusTimeout: true },
+  ]) {
+    const saved = { ...idp }
+    Object.assign(idp, invalid)
+    const result = await send(await start(true))
+    assert.equal(result.data.error, 'SIGN_IN_FAILED')
+    assert.ok(result.data.requestId)
+    assert.equal(result.headers['set-cookie'], undefined)
+    for (const key of Object.keys(invalid)) idp[key] = saved[key]
+  }
+  const wrongState = (await start(true)).replace(/state=[^&]+/, 'state=' + randomId())
+  assert.equal((await send(wrongState)).data.error, 'SIGN_IN_FAILED')
+  assert.deepEqual(cookies, before)
+  assert.deepEqual(await session(), { authenticated: false })
+})
+
+test('a refresh followed by one manual click reuses the signed-in Joy account', async (t) => {
+  const { signIn, session, logout, config, idp } = await fixture(t)
+  await signIn()
+  const original = await session()
+  await logout()
+  await config()
+  assert.deepEqual((await signIn(true)).data, { authenticated: false })
+  const calls = idp.tokenCalls
+  assert.deepEqual((await signIn()).data, { authenticated: true })
+  assert.equal(idp.tokenCalls, calls + 1)
+  assert.deepEqual(await session(), original)
+})
+
 test('local logout rotates credentials and blocks old or malformed rounds even after browser session loss', async (t) => {
   const { signIn, logout, idp, cookies, config } = await fixture(t)
   assert.equal((await signIn()).data.authenticated, true)
@@ -549,46 +630,22 @@ test('local logout rotates credentials and blocks old or malformed rounds even a
   assert(marker)
   cookies.delete(sessionName)
   await config()
-  assert.equal((await signIn(true)).data.authenticated, false)
+  assert.deepEqual((await signIn(true)).data, { authenticated: false })
   const original = cookies.get(marker)
   cookies.set(marker, original + 'x')
   idp.loginId = randomId()
   idp.at = Date.now()
-  assert.equal((await signIn(true)).data.authenticated, false)
+  assert.equal((await signIn(true)).data.error, 'SIGN_IN_FAILED')
   cookies.set(marker, original)
   assert.equal((await signIn(true)).data.authenticated, true)
   assert.equal(cookies.has(marker), false)
   await logout()
   idp.loginId = undefined
-  assert.equal((await signIn(true)).data.authenticated, false)
+  assert.equal((await signIn(true)).data.error, 'SIGN_IN_FAILED')
   assert.equal((await signIn()).data.authenticated, true)
 })
 
-const selectionRequired = { authenticated: false, selectAccount: true }
 const modeHeader = 'x-joy-logout-mode'
-
-test('a valid proof must belong to the current complete logout marker and browser', async (t) => {
-  const { send, session, start, completeLogout, cookies, config, idp, db } = await fixture(t)
-  await completeLogout()
-  const marker = [...cookies.keys()].find((name) => name.endsWith('-logout'))
-  const first = cookies.get(marker)
-  await completeLogout()
-  idp.token = { joy_account_selected: true }
-  const callback = await start()
-  cookies.set(marker, first)
-  assert.equal((await send(callback)).data.authenticated, false)
-  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
-  await config()
-  assert.notEqual(cookies.get(marker), first)
-  assert.deepEqual(await session(), selectionRequired)
-  const next = await start()
-  const browser = [...cookies.keys()].find((name) => !name.endsWith('-logout'))
-  cookies.delete(browser)
-  await config()
-  assert.equal((await send(next)).data.authenticated, false)
-  assert.equal(db.prepare('SELECT count(*) n FROM pending_signins').get().n, 0)
-  assert.deepEqual(await session(), selectionRequired)
-})
 
 test('logout rejects ambiguous modes, failed CSRF and uncommitted writes without confirmation', async (t) => {
   const { send, config, signIn, session, db, logout } = await fixture(t)
@@ -599,7 +656,7 @@ test('logout rejects ambiguous modes, failed CSRF and uncommitted writes without
     [{}, {}, 400],
     [{ mode: 'normal' }, {}, 400],
     [{ mode: 'unknown' }, {}, 400],
-    [{ ...complete, selectAccount: true }, {}, 400],
+    [complete, {}, 400],
     [complete, { 'content-type': 'text/plain' }, 400],
     [complete, { 'x-csrf-token': 'stale' }, 403],
     [complete, { origin: 'https://other.example.test' }, 403],
@@ -610,7 +667,7 @@ test('logout rejects ambiguous modes, failed CSRF and uncommitted writes without
   }
   assert.equal((await send('/logout?mode=complete', 'POST')).status, 400)
   db.exec("CREATE TRIGGER fail_write BEFORE INSERT ON browsers BEGIN SELECT RAISE(ABORT,'failed'); END")
-  const failed = await send('/logout', 'POST', {}, complete)
+  const failed = await send('/logout', 'POST')
   assert.equal(failed.status, 503)
   assert.equal(failed.headers[modeHeader], undefined)
   assert.equal(failed.headers['set-cookie'], undefined)
@@ -621,126 +678,280 @@ test('logout rejects ambiguous modes, failed CSRF and uncommitted writes without
   assert.equal(normal.headers[modeHeader], undefined)
 })
 
-test('complete logout survives refresh, another ordinary logout, session loss and a new Joy round', async (t) => {
-  const { cookies, idp, send, db, session, signIn, config, logout, completeLogout } = await fixture(t)
-  await signIn()
-  idp.statusTimeout = true
-  const before = idp.providerCalls.length
-  const response = await completeLogout()
-  assert.equal(response.status, 204)
-  assert.equal(response.data, '')
-  assert.equal(response.headers[modeHeader], 'complete')
-  assert.match(response.headers['set-cookie'][1], /-logout=.*HttpOnly; Secure; SameSite=Lax/)
-  assert.equal(response.headers['cache-control'], 'no-store')
-  assert.deepEqual(await session(), selectionRequired)
-  idp.statusTimeout = false
+function selectSecondAccount(idp) {
+  idp.token = { joy_account_selected: true }
+  idp.sub = 'identity-two'
+  idp.email = 'second@example.test'
+  idp.name = 'Taylor'
   idp.loginId = randomId()
-  idp.at = Date.now()
-  assert.equal((await logout()).headers[modeHeader], undefined)
-  assert.deepEqual(await session(), selectionRequired)
-  const marker = [...cookies.keys()].find((name) => name.endsWith('-logout'))
-  const browser = [...cookies.keys()].find((name) => !name.endsWith('-logout'))
-  cookies.delete(marker)
-  assert.deepEqual(await session(), selectionRequired)
-  await config()
-  assert(cookies.has(marker))
-  cookies.delete(browser)
-  assert.deepEqual(await session(), selectionRequired)
-  await config()
-  assert.deepEqual(await session(), selectionRequired)
-  assert.equal((await send('/login/joy?sdk=1&silent=1')).status, 403)
+  idp.grant = randomId()
+}
+
+test('switch is available only to verified site accounts and never leaks into the authorization request', async (t) => {
+  const { send, db, idp, signIn, switchAccount, session } = await fixture(t)
+  for (const query of [
+    'switch=0',
+    'switch=1&silent=1',
+    'switch=1&switch=1',
+    'switch=true',
+    'mode=switch',
+  ]) {
+    assert.equal((await send('/login/joy?sdk=1&' + query)).status, 400)
+  }
+  for (const headers of [{}, { cookie: '' }]) {
+    const guest = await send('/login/joy?sdk=1&switch=1', 'GET', headers)
+    assert.equal(guest.status, 401)
+    assert.equal(guest.data.authorizationUrl, undefined)
+  }
   assert.equal(db.prepare('SELECT count(*) n FROM pending_signins').get().n, 0)
-  assert.equal(idp.providerCalls.length, before)
-  assert.equal((await signIn()).data.authenticated, false)
-  assert.deepEqual(await session(), selectionRequired)
+  assert.equal(idp.providerCalls.length, 0)
+  await signIn()
+  selectSecondAccount(idp)
+  assert.equal((await switchAccount()).data.authenticated, true)
+  assert.equal((await session()).user.email, idp.email)
 })
 
-test('only top-level boolean proof on the current manual transaction can finish selection', async (t) => {
-  const { idp, start, send, signIn, session, completeLogout, config, db } = await fixture(t)
-  const before = await start()
-  await completeLogout()
-  await config()
-  idp.token = { joy_account_selected: true }
-  assert.equal((await send(before)).data.authenticated, false)
-  assert.equal((await send('/login/joy?sdk=1&selectAccount=true')).status, 400)
-  assert.equal((await send((await start()) + '&joy_account_selected=true')).data.authenticated, false)
-  idp.claims = { joy_account_selected: true }
-  for (const proof of [undefined, false, 'true', 1, null]) {
-    idp.token = { joy_account_selected: proof }
-    assert.equal((await signIn()).data.authenticated, false)
-    assert.deepEqual(await session(), selectionRequired)
+test('expired, revoked and unverifiable sessions cannot start a switch', async (t) => {
+  const { send, db, idp, signIn, session } = await fixture(t)
+  await signIn()
+  async function rejectSwitch(status) {
+    const response = await send('/login/joy?sdk=1&switch=1')
+    assert.equal(response.status, status)
+    assert.equal(response.data.authorizationUrl, undefined)
+    assert.equal(db.prepare('SELECT count(*) n FROM pending_signins').get().n, 0)
   }
-  idp.token = { joy_account_selected: true }
-  const cancelled = await start()
-  assert.equal((await send('/auth/joy/cancel', 'POST')).status, 204)
-  assert.equal((await send(cancelled)).data.authenticated, false)
-  const denied = (await start()).replace(/code=[^&]+/, 'error=consent_required')
-  assert.equal((await send(denied)).data.authenticated, false)
-  const expired = await start()
-  db.prepare('UPDATE pending_signins SET deadline=0').run()
-  assert.equal((await send(expired)).data.authenticated, false)
-  idp.isActive = false
-  assert.equal((await signIn()).data.authenticated, false)
-  idp.isActive = true
   idp.statusTimeout = true
-  assert.equal((await signIn()).data.authenticated, false)
+  await rejectSwitch(503)
   idp.statusTimeout = false
-  assert.deepEqual(await session(), selectionRequired)
-  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
-  assert.equal((await signIn()).data.authenticated, true)
   assert.equal((await session()).authenticated, true)
+  idp.isActive = false
+  await rejectSwitch(401)
+  assert.deepEqual(await session(), { authenticated: false })
+  idp.isActive = true
+  await signIn()
+  db.exec("UPDATE browsers SET data=json_set(data, '$.auth.expires', 1)")
+  await rejectSwitch(401)
+  assert.deepEqual(await session(), { authenticated: false })
 })
 
-test('a newer selection invalidates even an exchange in progress, before either account is written', async (t) => {
-  const { idp, start, send, session, completeLogout, db } = await fixture(t)
-  await completeLogout()
-  idp.token = { joy_account_selected: true }
-  const stale = await start()
-  const earlier = await start()
-  assert.equal((await send(stale)).data.authenticated, false)
-  assert.equal(idp.tokenCalls, 0)
-  const paused = Promise.withResolvers()
-  const proceed = Promise.withResolvers()
+test('an expired original session cannot be replaced by a valid new account', async (t) => {
+  const { db, idp, signIn, session, switchAccount } = await fixture(t)
+  await signIn()
+  selectSecondAccount(idp)
+  idp.onProfile = () => db.exec("UPDATE browsers SET data=json_set(data, '$.auth.expires', 1)")
+  const result = await switchAccount()
+  assert.equal(result.data.error, 'SIGN_IN_FAILED')
+  assert.equal(result.headers['set-cookie'], undefined)
+  assert.deepEqual(await session(), { authenticated: false })
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+})
+
+test('a revoked original grant blocks switching even when the selected account is valid', async (t) => {
+  const { db, idp, signIn, session, startSwitch, send } = await fixture(t)
+  await signIn()
+  const callback = await startSwitch()
+  idp.revokedGrant = idp.grant
+  selectSecondAccount(idp)
+  const result = await send(callback)
+  assert.equal(result.data.error, 'SIGN_IN_FAILED')
+  assert.deepEqual(await session(), { authenticated: false })
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+})
+
+test('a slow grant check in the first tab cannot supersede a later switch', async (t) => {
+  const { signIn, idp, send, startSwitch, db, session } = await fixture(t)
+  await signIn()
+  const checking = Promise.withResolvers()
+  const release = Promise.withResolvers()
   idp.onCheck = () => {
-    paused.resolve()
-    return proceed.promise
+    delete idp.onCheck
+    checking.resolve()
+    return release.promise
   }
-  const incoming = send(earlier)
-  await paused.promise
-  const latest = await start()
-  proceed.resolve()
-  assert.equal((await incoming).data.authenticated, false)
-  assert.deepEqual(await session(), selectionRequired)
-  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
-  assert.equal((await send(latest)).data.authenticated, true)
+  const first = send('/login/joy?sdk=1&switch=1')
+  await checking.promise
+  const second = await startSwitch()
+  release.resolve()
+  const stale = await first
+  assert.equal(Object.hasOwn(stale.data, 'authorizationUrl'), false)
+  assert.equal(db.prepare('SELECT count(*) n FROM pending_signins').get().n, 1)
+  selectSecondAccount(idp)
+  assert.equal((await send(second)).data.authenticated, true)
+  assert.equal((await session()).user.email, idp.email)
 })
 
-test('selecting B leaves A bound on another browser and late A cannot replace B or leak its profile', async (t) => {
-  const { idp, signIn, start, send, session, visitor, completeLogout, db, cookies } = await fixture(t)
-  idp.name = 'First'
-  idp.social = { provider: 'telegram', phone_number: '+12345678' }
+test('a denied switch consumes only its own state', async (t) => {
+  const { signIn, start, startSwitch, db, send, session } = await fixture(t)
+  await signIn()
+  const before = await session()
+  await start()
+  const denied = await startSwitch()
+  const independent = await start()
+  await send(denied.replace(/code=[^&]+/, 'error=access_denied'))
+  assert.equal(db.prepare('SELECT count(*) n FROM pending_signins').get().n, 2)
+  assert.deepEqual(await session(), before)
+  assert.equal((await send(independent)).data.authenticated, true)
+})
+
+test('manual URLs are fresh even while signed in and ordinary login cannot change accounts', async (t) => {
+  const { signIn, session, start, send, db, idp, visitor } = await fixture(t)
+  await signIn()
+  const original = await session()
+  const first = await start()
+  const second = await start()
+  assert.notEqual(first, second)
+  selectSecondAccount(idp)
+  idp.token = {}
+  assert.equal((await send(first)).data.authenticated, false)
+  assert.deepEqual(await session(), original)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+  const other = visitor()
+  await other.config()
+  await other.signIn()
+  assert.notEqual((await other.session()).user.id, original.user.id)
+  assert.equal((await send(second)).data.authenticated, false)
+  assert.deepEqual(await session(), original)
+})
+
+test('only switching accepts an explicit boolean selection proof from the token response', async (t) => {
+  const { signIn, idp, startSwitch, switchAccount, session, send, db } = await fixture(t)
+  for (const value of [false, true, 'true', null, 0]) {
+    idp.token = { joy_account_selected: value }
+    assert.equal((await signIn()).data.authenticated, false)
+    assert.equal((await signIn(true)).data.authenticated, false)
+  }
+  idp.token = {}
+  await signIn()
+  const original = await session()
+  selectSecondAccount(idp)
+  idp.claims = { joy_account_selected: true }
+  for (const value of [undefined, false, 'true', 1, null]) {
+    idp.token = { joy_account_selected: value }
+    assert.equal((await switchAccount()).data.authenticated, false)
+    assert.deepEqual(await session(), original)
+  }
+  idp.token = { joy_account_selected: true }
+  for (const extra of ['&switch=1', '&joy_account_selected=true']) {
+    assert.equal((await send((await startSwitch()) + extra)).data.authenticated, false)
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+  assert.deepEqual(await session(), original)
+})
+
+test('switching replaces only this session, rotates CSRF, and never reassigns the first account', async (t) => {
+  const { signIn, idp, switchAccount, session, config, visitor, db, logout, send } = await fixture(t)
+  idp.social = { provider: 'telegram', phone_number: '+12025550123' }
   await signIn()
   const first = await session()
   const other = visitor()
   await other.config()
-  await other.signIn(true)
-  await completeLogout()
-  idp.token = { joy_account_selected: true }
-  const late = await start()
-  idp.email = 'second@example.test'
-  idp.name = 'Second'
-  idp.sub = 'identity-two'
-  delete idp.social
-  assert.equal((await signIn()).data.authenticated, true)
-  assert.equal((await send(late)).data.authenticated, false)
+  await other.signIn()
+  const before = await config()
+  selectSecondAccount(idp)
+  idp.social = undefined
+  const response = await switchAccount()
+  assert.equal(response.data.authenticated, true)
+  assert.ok(response.headers['set-cookie'])
+  assert.equal((await send('/logout', 'POST')).status, 403)
+  assert.notEqual((await config()).data.csrf, before.data.csrf)
   const second = await session()
   assert.notEqual(second.user.id, first.user.id)
-  assert.equal(second.user.nickname, 'Second')
+  assert.equal(second.user.email, idp.email)
+  assert.equal(second.user.nickname, 'Taylor')
   assert.equal(second.user.telegramPhone, null)
   assert.deepEqual(await other.session(), first)
   assert.equal(db.prepare('SELECT count(*) n FROM joy_identities').get().n, 2)
-  assert(![...cookies.keys()].some((name) => name.endsWith('-logout')))
+  await logout()
+  idp.token = {}
+  idp.sub = 'identity-one'
+  idp.email = first.user.email
+  assert.equal((await signIn(true)).data.authenticated, false)
+  assert.equal((await signIn()).data.authenticated, true)
+  assert.equal((await session()).user.id, first.user.id)
 })
+
+test('a failed session rotation rolls back the new account, binding and cookie', async (t) => {
+  const { signIn, session, switchAccount, idp, db, config } = await fixture(t)
+  await signIn()
+  const before = await session()
+  const { data } = await config()
+  selectSecondAccount(idp)
+  db.exec(
+    "CREATE TRIGGER fail_rotation BEFORE INSERT ON browsers WHEN json_extract(NEW.data, '$.version') > 1 BEGIN SELECT RAISE(ABORT,'failed'); END",
+  )
+  const result = await switchAccount()
+  assert.equal(result.data.authenticated, false)
+  assert.equal(result.headers['set-cookie'], undefined)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+  assert.equal(db.prepare('SELECT count(*) n FROM joy_identities').get().n, 1)
+  assert.equal((await config()).data.csrf, data.csrf)
+  assert.deepEqual(await session(), before)
+})
+
+test('switch rejection, expiration, revocation and profile errors leave A intact', async (t) => {
+  const { signIn, idp, startSwitch, session, config, db, send } = await fixture(t)
+  await signIn()
+  const a = await session()
+  await config()
+  selectSecondAccount(idp)
+  const denied = await startSwitch()
+  assert.equal(
+    (await send(denied.replace(/code=[^&]+/, 'error=access_denied'))).data.authenticated,
+    false,
+  )
+  const expired = await startSwitch()
+  db.exec('UPDATE pending_signins SET deadline=0')
+  assert.equal((await send(expired)).data.authenticated, false)
+  for (const bad of [
+    { profileSub: 'someone-else' },
+    { isActive: false },
+    { status: 503 },
+    { statusTimeout: true },
+    { email: a.user.email },
+  ]) {
+    const saved = { ...idp }
+    const callback = await startSwitch()
+    Object.assign(idp, bad)
+    const result = await send(callback)
+    assert.equal(result.data.authenticated, false)
+    assert.equal(result.data.error, 'SIGN_IN_FAILED')
+    for (const key of Object.keys(bad)) idp[key] = saved[key]
+    assert.deepEqual(await session(), a)
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+})
+
+for (const action of ['switch', 'logout', 'change original account', 'change version']) {
+  test('a pending switch cannot commit after ' + action, async (t) => {
+    const { signIn, session, config, idp, db, send, logout, startSwitch, switchAccount } =
+      await fixture(t)
+    await signIn()
+    const a = await session()
+    await config()
+    selectSecondAccount(idp)
+    const ready = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    idp.onProfile = () => {
+      ready.resolve()
+      return release.promise
+    }
+    const incoming = switchAccount()
+    await ready.promise
+    delete idp.onProfile
+    let next
+    if (action === 'switch') next = await startSwitch()
+    if (action === 'logout') await logout()
+    if (action === 'change original account')
+      db.exec("UPDATE browsers SET data=json_set(data,'$.auth.userId',999)")
+    if (action === 'change version') db.exec("UPDATE browsers SET data=json_set(data,'$.version',99)")
+    release.resolve()
+    assert.equal((await incoming).data.authenticated, false)
+    assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+    if (action === 'logout') assert.deepEqual(await session(), { authenticated: false })
+    if (action === 'switch') assert.deepEqual(await session(), a)
+    if (next) assert.equal((await send(next)).data.authenticated, true)
+  })
+}
 
 test('logout while status is pending invalidates the callback before account creation', async (t) => {
   const { db, idp, signIn, logout, session } = await fixture(t)
@@ -759,30 +970,19 @@ test('logout while status is pending invalidates the callback before account cre
   assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
 })
 
-test('cancelling an unfinished dialog closes its pending code without logging the browser out', async (t) => {
-  const { start, send, idp, session, signIn, config } = await fixture(t)
-  const url = await start()
-  assert.equal((await send('/auth/joy/cancel', 'POST', { 'x-csrf-token': 'bad' })).status, 403)
-  assert.equal((await send('/auth/joy/cancel', 'POST')).status, 204)
-  assert.equal((await send(url)).data.authenticated, false)
-  assert.equal(idp.tokenCalls, 0)
-  await signIn()
-  await config()
-  await send('/auth/joy/cancel', 'POST')
-  assert.equal((await session()).authenticated, true)
-})
-
 test('old timestamps, repeated IDs and invalid clocks allow only explicit sign-in after logout', async (t) => {
   const { idp, signIn, logout } = await fixture(t)
   await signIn()
   await logout()
   const loginTime = idp.at
   idp.at = Date.now()
-  assert.equal((await signIn(true)).data.authenticated, false)
+  assert.deepEqual((await signIn(true)).data, { authenticated: false })
   idp.loginId = randomId()
-  for (const invalidTime of [loginTime, 0, Date.now() + 60000, undefined]) {
+  idp.at = loginTime
+  assert.deepEqual((await signIn(true)).data, { authenticated: false })
+  for (const invalidTime of [0, Date.now() + 60000, undefined]) {
     idp.at = invalidTime
-    assert.equal((await signIn(true)).data.authenticated, false)
+    assert.equal((await signIn(true)).data.error, 'SIGN_IN_FAILED')
   }
   assert.equal((await signIn()).data.authenticated, true)
 })
@@ -895,18 +1095,34 @@ test('disabled social permission blocks registration, missing Telegram number do
   assert.equal((await session()).user.telegramPhone, null)
 })
 
-test('cancel during exchange invalidates the callback before any new user is written', async (t) => {
-  const { idp, send, db, signIn } = await fixture(t)
-  const started = Promise.withResolvers()
-  const release = Promise.withResolvers()
-  idp.onProfile = () => {
-    started.resolve()
-    return release.promise
-  }
-  const response = signIn()
-  await started.promise
-  assert.equal((await send('/auth/joy/cancel', 'POST')).status, 204)
-  release.resolve()
-  assert.equal((await response).data.authenticated, false)
-  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
-})
+test(
+  'a disconnected switch callback leaves the existing account intact',
+  { timeout: 5000 },
+  async (t) => {
+    const { server, idp, send, db, signIn, startSwitch, session } = await fixture(t)
+    await signIn()
+    const first = await session()
+    selectSecondAccount(idp)
+    const url = await startSwitch()
+    const started = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    const closed = Promise.withResolvers()
+    idp.onProfile = () => {
+      started.resolve()
+      return release.promise
+    }
+    server.once('request', (_req, res) => res.once('close', closed.resolve))
+    const controller = new AbortController()
+    const aborted = assert.rejects(send(url, 'GET', {}, undefined, controller.signal), {
+      name: 'AbortError',
+    })
+    await started.promise
+    controller.abort()
+    await aborted
+    await closed.promise
+    release.resolve()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(await session(), first)
+    assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+  },
+)

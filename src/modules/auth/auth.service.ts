@@ -1,15 +1,16 @@
-import { ForbiddenException, Injectable } from '@nestjs/common'
+import { Injectable, UnauthorizedException } from '@nestjs/common'
 import { LoginError } from '../../common/diagnostics.js'
 import { Settings } from '../../config/settings.js'
 import { JoyClient, type VerifiedLogin } from '../joy/joy-client.js'
 import { StoreService } from './store.service.js'
-import { type Logout, randomId } from './types.js'
+import { type LoginIntent, type Logout, randomId } from './types.js'
 
-function mayRestore(identity: VerifiedLogin, marker: Logout | null | undefined) {
+function isLoggedOutRound(identity: VerifiedLogin, marker: Logout | null | undefined, stored?: Logout) {
   const { loginId, loginTime } = identity
-  if (!loginId || !loginTime || marker === null) return false
-  if (!marker) return true
-  return marker.time > 0 && loginTime > marker.time && loginId !== marker.loginId
+  if (!loginId || !loginTime || marker === null) throw new LoginError('ROUND')
+  return [marker, stored].some(
+    (logout) => logout && (loginTime <= logout.time || loginId === logout.loginId),
+  )
 }
 
 @Injectable()
@@ -29,10 +30,6 @@ export class AuthService {
     }
     return {
       token,
-      restoreMarker:
-        browser.logout?.selectionId && browser.logout.selectionId !== marker?.selectionId
-          ? browser.logout
-          : undefined,
       data: {
         ...this.config.joy,
         enabled: Boolean(this.config.secret),
@@ -52,49 +49,54 @@ export class AuthService {
     })
   }
 
-  async session(key: string, marker?: Logout | null) {
+  async session(key: string) {
     const browser = this.store.readBrowser(key)
-    if (browser?.logout?.selectionId || marker?.selectionId)
-      return { authenticated: false, selectAccount: true }
     const auth = browser?.auth
     if (!browser || !auth) return { authenticated: false }
     const isValid = auth.expires > Date.now() && (await this.joy.verifyGrant(auth.grant))
-    const latest = this.store.requireBrowser(key)
-    if (browser.version !== latest.version) throw new LoginError('SESSION_CHANGED')
-    if (isValid && auth.expires > Date.now()) {
+    return this.store.transaction(() => {
+      const latest = this.store.requireBrowser(key)
+      if (browser.version !== latest.version || latest.auth?.userId !== auth.userId)
+        throw new LoginError('SESSION_CHANGED')
+      if (!isValid || auth.expires <= Date.now()) {
+        delete latest.auth
+        latest.version++
+        this.store.saveBrowser(key, latest)
+        return { authenticated: false }
+      }
       const account = this.store.user(auth.userId)
       return {
         authenticated: true,
         user: {
           ...account,
-          // Show the current verified address without changing the local account binding.
           email: auth.profile?.email ?? account.email,
           nickname: auth.profile?.nickname ?? null,
           telegramPhone: auth.profile?.telegramPhone ?? null,
         },
       }
-    }
-    delete latest.auth
-    latest.version++
-    this.store.saveBrowser(key, latest)
-    return { authenticated: false }
+    })
   }
 
-  async authorize(key: string, silent: boolean, marker?: Logout | null) {
-    const browser = this.store.requireBrowser(key)
-    if (browser.logout?.selectionId || marker?.selectionId) {
-      if (silent) throw new ForbiddenException()
-      // Invalidate the previous selection before waiting on the issuer.
-      const attempt = this.store.issue(key, false, marker)
-      await this.joy.verifySetup()
-      return this.joy.createAuthorization(attempt)
+  async authorize(key: string, intent: LoginIntent) {
+    if (intent === 'silent' && (await this.session(key)).authenticated) return { authenticated: true }
+    let sequence: number | undefined
+    if (intent === 'switch') {
+      sequence = this.store.reserveSwitchSequence(key)
+      if (sequence === undefined || !(await this.session(key)).authenticated)
+        throw new UnauthorizedException()
     }
-    if ((await this.session(key, marker)).authenticated) return { authenticated: true }
+    // A manual sign-in also needs a fresh URL when the SDK only synchronizes the app.
+    const attempt = this.store.issue(key, intent, sequence)
     await this.joy.verifySetup()
-    return this.joy.createAuthorization(this.store.issue(key, silent, marker))
+    return this.joy.createAuthorization(attempt)
   }
 
-  async callback(key: string, params: URLSearchParams, marker?: Logout | null) {
+  async callback(
+    key: string,
+    params: URLSearchParams,
+    isDisconnected: () => boolean,
+    marker?: Logout | null,
+  ) {
     const state = params.get('state')
     if (!state || !/^[\w-]{43}$/.test(state) || params.getAll('state').length !== 1)
       throw new LoginError('CALLBACK')
@@ -108,19 +110,28 @@ export class AuthService {
     )
       throw new LoginError('CALLBACK')
     const identity = await this.joy.redeem(attempt, code)
+    // The original account's grant can expire or be revoked while the user is choosing.
+    const isSwitch = attempt.intent === 'switch'
+    if (isSwitch && !(await this.session(key)).authenticated) throw new LoginError('SESSION_CHANGED')
     return this.store.transaction(() => {
       const browser = this.store.requireBrowser(key)
-      if (browser.auth || browser.version !== attempt.version || attempt.deadline <= Date.now())
-        throw new LoginError('SESSION_CHANGED')
       if (
-        browser.logout?.selectionId !== attempt.selectionId ||
-        marker?.selectionId !== attempt.selectionId ||
-        (attempt.selectionId && (attempt.silent || !identity.isAccountSelected))
+        isDisconnected() ||
+        browser.version !== attempt.version ||
+        (browser.sequence ?? 0) !== attempt.sequence ||
+        (browser.auth?.userId ?? null) !== attempt.originalUserId ||
+        (isSwitch && (!browser.auth || browser.auth.expires <= Date.now())) ||
+        attempt.deadline <= Date.now()
       )
-        throw new LoginError('MANUAL_REQUIRED')
-      if (attempt.silent && (!mayRestore(identity, marker) || !mayRestore(identity, browser.logout)))
-        throw new LoginError('ROUND')
-      const userId = this.store.matchAccount(identity.sub, identity.email, attempt.silent)
+        throw new LoginError('SESSION_CHANGED')
+      const isSilent = attempt.intent === 'silent'
+      // The callback is valid, but this Joy round cannot undo an explicit local sign-out.
+      if (isSilent && isLoggedOutRound(identity, marker, browser.logout)) return null
+      // A normal sign-in can only resume the same account. It cannot register a
+      // different identity or replace an authenticated user, even with a valid code.
+      const mustReuse = Boolean(browser.auth) && !isSwitch
+      const userId = this.store.matchAccount(identity.sub, identity.email, isSilent || mustReuse)
+      if (mustReuse && userId !== browser.auth?.userId) throw new LoginError('SESSION_CHANGED')
       const { email, nickname, telegramPhone } = identity
       delete browser.guestId
       browser.auth = {
@@ -136,17 +147,12 @@ export class AuthService {
     })
   }
 
-  cancel(key: string) {
-    this.store.invalidateAttempt(key)
-  }
-
-  logout(key: string, isComplete: boolean, prior?: Logout | null) {
+  logout(key: string, prior?: Logout | null) {
     return this.store.transaction(() => {
       const browser = this.store.requireBrowser(key)
       const logout: Logout = {
         time: Date.now(),
         loginId: browser.auth?.loginId ?? browser.logout?.loginId ?? prior?.loginId ?? null,
-        selectionId: isComplete ? randomId() : (browser.logout?.selectionId ?? prior?.selectionId),
       }
       delete browser.auth
       delete browser.guestId

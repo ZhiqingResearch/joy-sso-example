@@ -4,7 +4,15 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { Settings } from '../../config/settings.js'
 import { LoginError } from '../../common/diagnostics.js'
-import { randomId, digest, type BrowserState, type Logout, type SignIn, type User } from './types.js'
+import {
+  randomId,
+  digest,
+  type BrowserState,
+  type LoginIntent,
+  type Logout,
+  type SignIn,
+  type User,
+} from './types.js'
 
 @Injectable()
 export class StoreService implements OnModuleDestroy {
@@ -46,19 +54,16 @@ export class StoreService implements OnModuleDestroy {
   private _prepareSignIns() {
     this.transaction(() => {
       const columns = this.db.prepare("PRAGMA table_info('pending_signins')").all()
-      // Older flows had one slot per browser and did not bind the client or callback.
-      // Only those short-lived attempts expire on upgrade. Accounts and sessions stay intact.
-      if (columns.length && !columns.some((column) => column.name === 'client_id')) {
+      // Only pending authorizations from the earlier protocol must be restarted.
+      if (columns.length && !columns.some((column) => column.name === 'intent')) {
         this.db.exec('DROP TABLE pending_signins')
-      } else if (columns.length && !columns.some((column) => column.name === 'selection_id')) {
-        this.db.exec('ALTER TABLE pending_signins ADD COLUMN selection_id TEXT')
       }
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS pending_signins (
           state_hash TEXT PRIMARY KEY, browser TEXT NOT NULL REFERENCES browsers(key) ON DELETE CASCADE,
-          nonce TEXT NOT NULL, verifier TEXT NOT NULL, silent INTEGER NOT NULL, version INTEGER NOT NULL,
-          deadline INTEGER NOT NULL, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
-          selection_id TEXT
+          nonce TEXT NOT NULL, verifier TEXT NOT NULL, intent TEXT NOT NULL CHECK(intent IN ('manual','silent','switch')),
+          version INTEGER NOT NULL, sequence INTEGER NOT NULL, original_user_id INTEGER,
+          deadline INTEGER NOT NULL, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS pending_browser ON pending_signins(browser);
       `)
@@ -98,18 +103,9 @@ export class StoreService implements OnModuleDestroy {
   }
 
   newBrowser(key: string, marker?: Logout | null) {
-    const browser: BrowserState = { csrf: randomId(), version: 0 }
-    return this.transaction(() => {
-      if (marker?.selectionId) {
-        // Losing the session cookie must not leave a second, still usable selection flow.
-        this.db
-          .prepare("DELETE FROM browsers WHERE json_extract(data,'$.logout.selectionId')=?")
-          .run(marker.selectionId)
-        browser.logout = marker
-      }
-      this.saveBrowser(key, browser)
-      return browser
-    })
+    const browser: BrowserState = { csrf: randomId(), version: 0, logout: marker ?? undefined }
+    this.saveBrowser(key, browser)
+    return browser
   }
 
   replaceBrowser(key: string, browser: BrowserState) {
@@ -123,20 +119,28 @@ export class StoreService implements OnModuleDestroy {
     return token
   }
 
-  issue(key: string, silent: boolean, marker?: Logout | null) {
+  // Order switches before asynchronous grant checks, without creating a pending sign-in.
+  reserveSwitchSequence(key: string) {
+    return this.transaction(() => {
+      const browser = this.readBrowser(key)
+      if (!browser?.auth || browser.auth.expires <= Date.now()) return
+      browser.sequence = (browser.sequence ?? 0) + 1
+      this.saveBrowser(key, browser)
+      return browser.sequence
+    })
+  }
+
+  issue(key: string, intent: LoginIntent, sequence?: number) {
     return this.transaction(() => {
       const browser = this.requireBrowser(key)
-      if (browser.auth) throw new LoginError('SESSION_CHANGED')
-      const selectionId = browser.logout?.selectionId
-      if (selectionId !== marker?.selectionId) throw new LoginError('SESSION_CHANGED')
-      if (selectionId) {
-        if (silent) throw new LoginError('MANUAL_REQUIRED')
-        // Each new selection gets an exclusive generation. The version check also
-        // invalidates callbacks which have already consumed their state.
-        browser.version++
-        this.db.prepare('DELETE FROM pending_signins WHERE browser=?').run(key)
-        this.saveBrowser(key, browser)
-      }
+      if (
+        intent === 'switch' &&
+        (sequence === undefined ||
+          browser.sequence !== sequence ||
+          !browser.auth ||
+          browser.auth.expires <= Date.now())
+      )
+        throw new LoginError('SESSION_CHANGED')
       this.db.prepare('DELETE FROM pending_signins WHERE deadline <= ?').run(Date.now())
       const attempt: SignIn = {
         clientId: this.settings.joy.clientId,
@@ -144,41 +148,32 @@ export class StoreService implements OnModuleDestroy {
         state: randomId(),
         nonce: randomId(),
         verifier: randomId(),
-        silent,
-        selectionId,
+        intent,
+        sequence: browser.sequence ?? 0,
+        originalUserId: browser.auth?.userId ?? null,
         version: browser.version,
         deadline: Date.now() + 300000,
       }
       this.db
         .prepare(
           `INSERT INTO pending_signins
-          (state_hash,browser,nonce,verifier,silent,version,deadline,client_id,redirect_uri,selection_id)
-          VALUES(?,?,?,?,?,?,?,?,?,?)`,
+          (state_hash,browser,nonce,verifier,intent,version,sequence,original_user_id,deadline,client_id,redirect_uri)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           digest(attempt.state),
           key,
           attempt.nonce,
           attempt.verifier,
-          Number(silent),
+          intent,
           attempt.version,
+          attempt.sequence,
+          attempt.originalUserId,
           attempt.deadline,
           attempt.clientId,
           attempt.redirectUri,
-          attempt.selectionId ?? null,
         )
       return attempt
-    })
-  }
-
-  invalidateAttempt(key: string) {
-    this.transaction(() => {
-      const browser = this.requireBrowser(key)
-      if (browser.auth) return
-      this.db.prepare('DELETE FROM pending_signins WHERE browser=?').run(key)
-      // A callback already exchanging its code must fail its version check too.
-      browser.version++
-      this.saveBrowser(key, browser)
     })
   }
 
@@ -191,15 +186,17 @@ export class StoreService implements OnModuleDestroy {
       !row ||
       Number(row.deadline) <= Date.now() ||
       row.client_id !== this.settings.joy.clientId ||
-      row.redirect_uri !== this.settings.callback
+      row.redirect_uri !== this.settings.callback ||
+      (row.intent !== 'manual' && row.intent !== 'silent' && row.intent !== 'switch')
     )
       throw new LoginError('CALLBACK')
     return {
       clientId: row.client_id,
       redirectUri: row.redirect_uri,
       state,
-      silent: Boolean(row.silent),
-      selectionId: row.selection_id === null ? undefined : String(row.selection_id),
+      intent: row.intent,
+      sequence: Number(row.sequence),
+      originalUserId: row.original_user_id === null ? null : Number(row.original_user_id),
       version: Number(row.version),
       deadline: Number(row.deadline),
       nonce: String(row.nonce),
@@ -246,13 +243,13 @@ export class StoreService implements OnModuleDestroy {
     return this.user(Number(guest.lastInsertRowid))
   }
 
-  matchAccount(subject: string, email: string | undefined, isSilent: boolean) {
+  matchAccount(subject: string, email: string | undefined, mustReuse: boolean) {
     const { clientId, issuer } = this.settings.joy
     const linked = this.db
       .prepare('SELECT account FROM joy_identities WHERE app=? AND iss=? AND sub=?')
       .get(clientId, issuer, subject)
     if (linked) return Number(linked.account)
-    if (isSilent) throw new LoginError('MANUAL_REQUIRED')
+    if (mustReuse) throw new LoginError('MANUAL_REQUIRED')
     // All legacy profiles are self-asserted guests. Email can block, never grant ownership.
     if (
       email &&

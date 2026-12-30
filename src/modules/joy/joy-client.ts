@@ -9,7 +9,6 @@ type JoyDocument = Record<string, unknown>
 
 export interface VerifiedLogin extends JoyProfile {
   sub: string
-  isAccountSelected: boolean
   grant: string
   loginId: string | null
   loginTime: number | null
@@ -217,6 +216,13 @@ export class JoyClient {
     const exchangedAt = Date.now()
     const { data, ref } = await this._read(this._url('token_endpoint'), 'GRANT', form)
     const { id_token, access_token, joy_session, joy_login_id, joy_login_at } = data
+    // Only the token endpoint can attest to a user-selected account for this state.
+    if (
+      attempt.intent === 'switch'
+        ? data.joy_account_selected !== true
+        : Object.hasOwn(data, 'joy_account_selected')
+    )
+      throw new LoginError('GRANT', ref)
     if (
       typeof id_token !== 'string' ||
       typeof access_token !== 'string' ||
@@ -275,7 +281,6 @@ export class JoyClient {
     const nickname = typeof name === 'string' ? name.trim() : ''
     return {
       sub: payload.sub,
-      isAccountSelected: data.joy_account_selected === true,
       grant: joy_session,
       email: email?.toLowerCase(),
       nickname: nickname && nickname.length <= 128 && !nickname.includes('@') ? nickname : undefined,

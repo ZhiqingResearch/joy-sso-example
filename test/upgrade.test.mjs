@@ -44,8 +44,8 @@ test('upgrading a previous database preserves bindings and stamps and invalidate
   assert.equal(store.db.prepare('SELECT COUNT(*) n FROM pending_signins').get().n, 0)
   assert.equal(store.matchAccount('person', undefined, true), 42)
   assert.equal(store.user(42).stamps, 7)
-  const first = store.issue('browser', false)
-  const second = store.issue('browser', false)
+  const first = store.issue('browser', 'manual')
+  const second = store.issue('browser', 'silent')
   store.onModuleDestroy()
   store = new StoreService(cfg)
   for (const { state } of [first, second]) {

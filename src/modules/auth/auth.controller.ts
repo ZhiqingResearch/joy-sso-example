@@ -18,27 +18,11 @@ import { LoginError, reportFailure } from '../../common/diagnostics.js'
 class LoginParams {
   @Equals('1') sdk!: string
   @IsOptional() @Equals('1') silent?: string
+  @IsOptional() @Equals('1') switch?: string
 }
 
 class GuestInput {
   @IsEmail() @MaxLength(254) email!: string
-}
-
-function readLogoutMode(req: SiteRequest): 'normal' | 'complete' {
-  if (Object.keys(req.query).length) throw new BadRequestException()
-  // Express can give an empty body and an explicit JSON object the same shape.
-  if (!Number(req.headers['content-length']) && !req.headers['transfer-encoding']) return 'normal'
-  const body: unknown = req.body
-  if (
-    req.is('application/json') &&
-    body &&
-    typeof body === 'object' &&
-    Object.keys(body).length === 1 &&
-    'mode' in body &&
-    body.mode === 'complete'
-  )
-    return 'complete'
-  throw new BadRequestException()
 }
 
 @Controller()
@@ -50,8 +34,8 @@ export class AuthController {
 
   @Get('example/config')
   config(@Req() req: SiteRequest, @Res({ passthrough: true }) res: Response) {
-    const { data, token, restoreMarker } = this.auth.configuration(req.browserKey, req.marker)
-    this.cookies.write(res, token, restoreMarker)
+    const { data, token } = this.auth.configuration(req.browserKey, req.marker)
+    this.cookies.write(res, token)
     return data
   }
 
@@ -65,12 +49,14 @@ export class AuthController {
 
   @Get('auth/joy/session')
   session(@Req() req: SiteRequest) {
-    return this.auth.session(req.browserKey, req.marker)
+    return this.auth.session(req.browserKey)
   }
 
   @Get('login/joy')
   authorize(@Req() req: SiteRequest, @Query() params: LoginParams) {
-    return this.auth.authorize(req.browserKey, params.silent === '1', req.marker)
+    if (params.silent && params.switch) throw new BadRequestException()
+    const intent = params.switch ? 'switch' : params.silent ? 'silent' : 'manual'
+    return this.auth.authorize(req.browserKey, intent)
   }
 
   @Get('auth/joy/callback')
@@ -78,7 +64,8 @@ export class AuthController {
     try {
       if (req.path !== '/auth/joy/callback') throw new LoginError('CALLBACK')
       const params = new URLSearchParams(req.originalUrl.slice(req.path.length))
-      const token = await this.auth.callback(req.browserKey, params, req.marker)
+      const token = await this.auth.callback(req.browserKey, params, () => res.destroyed, req.marker)
+      if (token === null) return { authenticated: false }
       this.cookies.write(res, token, null)
       return { authenticated: true }
     } catch (error) {
@@ -88,18 +75,16 @@ export class AuthController {
     }
   }
 
-  @Post('auth/joy/cancel')
-  @HttpCode(204)
-  cancel(@Req() req: SiteRequest) {
-    this.auth.cancel(req.browserKey)
-  }
-
   @Post('logout')
   @HttpCode(204)
   logout(@Req() req: SiteRequest, @Res({ passthrough: true }) res: Response) {
-    const isComplete = readLogoutMode(req) === 'complete'
-    const { token, logout } = this.auth.logout(req.browserKey, isComplete, req.marker)
+    if (
+      Object.keys(req.query).length ||
+      Number(req.headers['content-length']) ||
+      req.headers['transfer-encoding']
+    )
+      throw new BadRequestException()
+    const { token, logout } = this.auth.logout(req.browserKey, req.marker)
     this.cookies.write(res, token, logout)
-    if (isComplete) res.setHeader('X-Joy-Logout-Mode', 'complete')
   }
 }

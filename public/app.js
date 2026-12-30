@@ -1,21 +1,14 @@
 const byId = (id) => document.getElementById(id)
 const loginButton = byId('sign-in')
 const leave = byId('leave')
-const logoutDialog = byId('logout-dialog')
-const logoutButton = byId('logout-normal')
-const completeLogoutButton = byId('logout-complete')
+const switchButton = byId('switch-account')
 const notice = byId('notice')
-let loadedScript
 let sdk
-let isInitializing = false
 let isSignedIn = false
+let isSwitching = false
 let isSigningOut = false
-let isManual = false
-let shouldConfirmReturn = false
+let isDestroyed = false
 let revision = 0
-let csrf
-let sessionRequest
-let csrfRefresh
 
 // The remote login frame cannot fetch images from a loopback address.
 async function getLogo() {
@@ -32,7 +25,7 @@ function getLoginTheme(mark) {
   const styles = getComputedStyle(document.documentElement)
   const value = (name) => styles.getPropertyValue(name).trim()
   const maxWidth = parseInt(value('--dialog-max-width'), 10)
-  // Folio's original dialog uses min(92vw, 445px). The SDK expects integer pixels.
+  // Keep the Folio dialog within the viewport and use integer pixels.
   return {
     title: 'Sign in to Folio',
     description: 'Choose how to open your travel journal.',
@@ -69,68 +62,64 @@ async function getJson(url) {
 }
 
 function loadScript(webOrigin) {
-  if (loadedScript) return loadedScript
-  loadedScript = new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const tag = document.createElement('script')
     tag.fetchPriority = 'high'
     tag.src = webOrigin + '/sdk/joy-sso.js'
     tag.onload = () => resolve(window.JoySSO)
-    tag.onerror = () => {
-      tag.remove()
-      loadedScript = undefined
-      reject(new Error('Script unavailable'))
-    }
+    tag.onerror = () => reject(new Error('Script unavailable'))
     document.head.append(tag)
   })
-  return loadedScript
 }
 
-function present(authenticated, user) {
-  shouldConfirmReturn = !authenticated
-  isSignedIn = authenticated
-  byId('welcome').hidden = authenticated
-  byId('profile').hidden = !authenticated
+function clearAccountData() {
+  for (const id of ['nickname', 'email', 'telegram-phone']) byId(id).textContent = ''
+  for (const id of ['user-id', 'stamps']) byId(id).textContent = '—'
+}
+
+function renderActions() {
+  loginButton.hidden = isSignedIn
+  switchButton.hidden = leave.hidden = byId('hint').hidden = !isSignedIn
+  switchButton.inert = isSigningOut
+  leave.inert = isSwitching || isSigningOut
+}
+
+function applySession(session) {
+  if (isDestroyed) return
+  revision++
+  isSignedIn = session?.authenticated === true
+  renderActions()
+  clearAccountData()
+  byId('welcome').hidden = isSignedIn
+  byId('profile').hidden = !isSignedIn
+  if (!isSignedIn) return
+  const user = session.user
   for (const [id, value] of [
     ['nickname', user?.nickname],
     ['email', user?.email],
     ['telegram-phone', user?.telegramPhone],
   ]) {
     const field = byId(id)
-    field.textContent = authenticated ? value || 'Not provided' : ''
+    field.textContent = value || 'Not provided'
     field.classList.toggle('missing', !value)
   }
   byId('user-id').textContent = user?.id == null ? '—' : '#' + user.id
   byId('stamps').textContent = user?.stamps == null ? '—' : String(user.stamps)
-  notice.textContent = ''
 }
 
-async function handleSuccess(user) {
-  if (isSigningOut || isSignedIn) return
-  // An SDK notification can race a cancellation or an explicit logout in this tab.
-  if (shouldConfirmReturn || !user) {
-    const current = revision
-    const request = (sessionRequest ??= getJson('/auth/joy/session').catch(() => null))
-    const session = await request
-    if (sessionRequest === request) sessionRequest = undefined
-    if (current !== revision || isSigningOut || isSignedIn || session?.authenticated !== true) return
-    user = session.user
-  }
-  present(true, user)
-}
-
-function readCsrf(config) {
+function csrfHeaders(config) {
   if (typeof config.csrf !== 'string' || !config.csrf.trim()) throw Error('Missing CSRF')
-  const headers = { 'X-CSRF-Token': config.csrf }
-  if (sdk && config.csrf !== csrf) sdk.setCsrfHeaders(headers)
-  csrf = config.csrf
-  return headers
+  return { 'X-CSRF-Token': config.csrf }
 }
 
-async function initialize() {
+async function initialize(initialSession = null) {
+  applySession(initialSession)
   const config = await getJson('/example/config')
+  if (isDestroyed) return
   if (!config.enabled) throw Error('Login unavailable')
   const { clientId, issuer, webOrigin } = config
   const [api, mark] = await Promise.all([loadScript(webOrigin), logo])
+  if (isDestroyed) return
   sdk = api.init({
     clientId,
     issuer,
@@ -141,125 +130,97 @@ async function initialize() {
     loginUrl: '/login/joy',
     sessionUrl: '/auth/joy/session',
     logoutUrl: '/logout',
-    csrfHeaders: readCsrf(config),
+    csrfHeaders: csrfHeaders(config),
     requestTimeoutMs: 15000,
     loginTimeoutMs: 300000,
-    onSuccess: handleSuccess,
-    onClose() {
-      if (!isSignedIn) loginButton.focus({ preventScroll: true })
+    onSuccess(user) {
+      if (isDestroyed) return
+      notice.textContent = ''
+      applySession({ authenticated: true, user })
+    },
+    onSignedOut() {
+      applySession({ authenticated: false })
     },
     onError(error) {
       if (
-        isManual &&
-        !isSignedIn &&
+        !isDestroyed &&
+        !isSigningOut &&
         !['cancelled', 'login_required', 'consent_required'].includes(error.code)
       )
         showFailure(error)
     },
   })
-  notice.textContent = ''
+  // The SDK owns the login trigger, including clicks during the initial silent check.
+  loginButton.onclick = () => {
+    if (!isDestroyed && !isSignedIn && !isSigningOut && !isSwitching) return sdk.login(loginButton)
+  }
+  switchButton.onclick = switchAccount
+  leave.onclick = signOut
+  await sdk.autoLogin()
 }
 
-async function startHome() {
-  if (sdk || isInitializing) return
-  isInitializing = true
+async function refreshSession(startedAt) {
+  const session = await getJson('/auth/joy/session').catch(() => null)
+  if (revision === startedAt && typeof session?.authenticated === 'boolean') applySession(session)
+}
+
+async function switchAccount() {
+  if (isDestroyed || !isSignedIn || isSwitching || isSigningOut) return
+  const startedAt = revision
+  isSwitching = true
+  renderActions()
+  notice.textContent = ''
   try {
-    await initialize()
-    // The SDK owns foreground checks and notifies onSuccess on both initial and later returns.
-    if (location.pathname === '/') await sdk.autoLogin()
+    const result = await sdk.switchAccount(switchButton)
+    // A cancelled or failed switch can outlive the original site session.
+    if (revision === startedAt && result?.authenticated !== true) await refreshSession(startedAt)
   } catch (error) {
-    if (!sdk) showFailure(error)
-  } finally {
-    isInitializing = false
-  }
-}
-
-loginButton.onclick = async () => {
-  if (isSignedIn || isSigningOut || isManual) return
-  if (!sdk) {
-    if (isInitializing) notice.textContent = 'Sign-in is starting. Please try again shortly.'
-    else void startHome()
-    return
-  }
-  const current = ++revision
-  isManual = true
-  notice.textContent = ''
-  try {
-    // Keep the user gesture. Only the SDK owns the button's busy state, including on return.
-    const result = await sdk.login(loginButton)
-    if (current !== revision || isSignedIn) return
-    if (result.authenticated !== true) {
-      if (['cancelled', 'timeout'].includes(result.error)) {
-        shouldConfirmReturn = true
-        if (result.error === 'cancelled') void sdk.preload()
-        await csrfRefresh
-        if (current !== revision || isSignedIn || !csrf) return
-        await fetch('/auth/joy/cancel', {
-          method: 'POST',
-          credentials: 'same-origin',
-          redirect: 'error',
-          headers: { 'X-CSRF-Token': csrf },
-          signal: AbortSignal.timeout(3000),
-        }).catch(() => undefined)
-      }
-      if (!['cancelled', 'login_required', 'consent_required'].includes(result.error)) showFailure(result)
+    if (revision === startedAt) {
+      showFailure(error)
+      await refreshSession(startedAt)
     }
-  } catch (error) {
-    if (current !== revision || isSignedIn) return
-    showFailure(error)
   } finally {
-    if (current === revision) isManual = false
+    isSwitching = false
+    if (!isDestroyed) renderActions()
   }
 }
 
-leave.onclick = () => {
-  if (isSignedIn && !isSigningOut && !logoutDialog.open) logoutDialog.showModal()
-}
-byId('logout-cancel').onclick = () => logoutDialog.close()
-logoutButton.onclick = () => signOut('normal')
-completeLogoutButton.onclick = () => signOut('complete')
-
-async function signOut(mode) {
-  if (!isSignedIn || isSigningOut) return
-  logoutDialog.close()
+async function signOut() {
+  if (isDestroyed || !isSignedIn || isSwitching || isSigningOut) return
+  const startedAt = revision
   isSigningOut = true
-  isManual = false
-  ++revision
-  sessionRequest = undefined
-  leave.disabled = true
+  renderActions()
   notice.textContent = ''
-  let session
   try {
-    // Authentication and other tabs may have rotated both the session and CSRF.
-    readCsrf(await getJson('/example/config'))
-    const ok = mode === 'complete' ? await sdk.logout({ mode: 'complete' }) : await sdk.logout()
+    const config = await getJson('/example/config')
+    if (revision !== startedAt) return
+    sdk.setCsrfHeaders(csrfHeaders(config))
+    const ok = await sdk.logout()
+    if (revision !== startedAt) return
     if (ok !== true) throw new Error('Unconfirmed sign-out')
-    if (mode === 'complete') {
-      // An older cached SDK may ignore the mode and perform an ordinary sign-out.
-      session = await getJson('/auth/joy/session')
-      if (session.authenticated !== false || session.selectAccount !== true)
-        throw new Error('Account selection not confirmed')
-    }
-    present(false)
+    applySession({ authenticated: false })
+    loginButton.focus({ preventScroll: true })
   } catch {
-    // The server may have rotated the session even if the confirmation was lost.
-    session ??= await getJson('/auth/joy/session').catch(() => null)
-    if (session?.authenticated === true) present(true, session.user)
-    else if (session?.authenticated === false) present(false)
-    notice.textContent = 'Could not confirm sign-out. Please try again.'
-  } finally {
-    // A later manual cancellation must use the post-logout CSRF value, too.
-    if (!isSignedIn) {
-      csrf = undefined
-      csrfRefresh = getJson('/example/config')
-        .then(readCsrf)
-        .catch(() => undefined)
+    if (revision === startedAt) {
+      notice.textContent = 'Could not confirm sign-out. Please try again.'
+      await refreshSession(startedAt)
     }
-    leave.disabled = false
+  } finally {
     isSigningOut = false
-    const target = isSignedIn ? leave : loginButton
-    target.focus({ preventScroll: true })
+    if (!isDestroyed) renderActions()
   }
 }
 
-if (location.pathname === '/' || location.pathname === '/index.html') void startHome()
+window.addEventListener('pagehide', (event) => {
+  // A page in the back-forward cache is suspended and still owns its SDK instance.
+  if (event.persisted) return
+  isDestroyed = true
+  revision++
+  sdk?.destroy()
+})
+
+if (location.pathname === '/' || location.pathname === '/index.html') {
+  initialize().catch((error) => {
+    if (!isDestroyed) showFailure(error)
+  })
+}
