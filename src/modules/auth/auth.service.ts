@@ -21,10 +21,12 @@ export class AuthService {
     private readonly joy: JoyClient,
   ) {}
 
-  configuration(key: string, marker?: Logout | null) {
+  async configuration(key: string, marker?: Logout | null) {
     let browser = this.store.readBrowser(key)
     let token: string | undefined
     if (!browser) {
+      // Existing browsers must be able to fetch CSRF for local logout during an outage.
+      if (this.config.isUatSite && this.config.secret) await this.joy.verifySetup()
       token = randomId()
       browser = this.store.newBrowser(this.store.browserKey(token), marker)
     }
@@ -53,6 +55,7 @@ export class AuthService {
     const browser = this.store.readBrowser(key)
     const auth = browser?.auth
     if (!browser || !auth) return { authenticated: false }
+    if (this.config.isUatSite && auth.expires > Date.now()) await this.joy.verifySetup()
     const isValid = auth.expires > Date.now() && (await this.joy.verifyGrant(auth.grant))
     return this.store.transaction(() => {
       const latest = this.store.requireBrowser(key)
@@ -131,6 +134,11 @@ export class AuthService {
       // different identity or replace an authenticated user, even with a valid code.
       const mustReuse = Boolean(browser.auth) && !isSwitch
       const userId = this.store.matchAccount(identity.sub, identity.email, isSilent || mustReuse)
+      if (userId === null) {
+        // A verified new identity needs an explicit sign-in before creating a journal.
+        if (isSilent && !browser.auth) return null
+        throw new LoginError('MANUAL_REQUIRED')
+      }
       if (mustReuse && userId !== browser.auth?.userId) throw new LoginError('SESSION_CHANGED')
       const { email, nickname, telegramPhone } = identity
       delete browser.guestId

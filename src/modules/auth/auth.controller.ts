@@ -33,8 +33,8 @@ export class AuthController {
   ) {}
 
   @Get('example/config')
-  config(@Req() req: SiteRequest, @Res({ passthrough: true }) res: Response) {
-    const { data, token } = this.auth.configuration(req.browserKey, req.marker)
+  async config(@Req() req: SiteRequest, @Res({ passthrough: true }) res: Response) {
+    const { data, token } = await this.auth.configuration(req.browserKey, req.marker)
     this.cookies.write(res, token)
     return data
   }

@@ -138,7 +138,7 @@ test('unknown and guest sessions only expose sign-in, even with the SDK ready', 
     assert.deepEqual(calls, ['autoLogin'])
     assert.deepEqual(
       requests.map((r) => r.url),
-      ['/example/config'],
+      ['/example/config', '/auth/joy/session'],
     )
     clients[0].onSuccess()
     assert.equal(byId('switch-account').hidden, false)
@@ -146,6 +146,72 @@ test('unknown and guest sessions only expose sign-in, even with the SDK ready', 
     assert.equal(byId('sign-in').hidden, true)
     await byId('sign-in').onclick()
     assert.deepEqual(calls, ['autoLogin'])
+  }
+})
+
+test('a full-page return reconciles the original account once without restarting login', async () => {
+  for (const outcome of ['cancelled', 'request_failed', 'rejected', 'empty']) {
+    const { byId, clients, replies, calls, requests } = createPage('/index.html')
+    const returned = Promise.withResolvers()
+    replies.autoLogin = returned.promise
+    replies.session = local
+    await settle()
+    const error = { code: 'request_failed', requestId: 'reference-1234', message: 'private' }
+    if (outcome === 'rejected') returned.reject(error)
+    else {
+      if (outcome === 'request_failed') clients[0].onError(error)
+      returned.resolve(outcome === 'empty' ? guest : { authenticated: false, error: outcome })
+    }
+    await settle()
+    assert.deepEqual(calls, ['autoLogin'])
+    assert.deepEqual(
+      requests.map((r) => r.url),
+      ['/example/config', '/auth/joy/session'],
+    )
+    assert.equal(byId('user-id').textContent, '#7')
+    assert.equal(byId('switch-account').hidden, false)
+    assert.equal(byId('leave').hidden, false)
+    assert.equal(byId('sign-in').hidden, true)
+    if (outcome === 'request_failed' || outcome === 'rejected') {
+      assert.match(byId('notice').textContent, /reference-1234/)
+      assert.doesNotMatch(byId('notice').textContent, /private/)
+    } else assert.equal(byId('notice').textContent, '')
+  }
+})
+
+test('a full-page return cannot recover an expired or unverified session from the SDK result', async () => {
+  for (const session of [guest, { authenticated: 'true' }, null]) {
+    const { byId, calls, replies } = createPage()
+    replies.autoLogin = { authenticated: false, error: 'cancelled', user: local.user }
+    replies.session = session
+    await settle()
+    assert.equal(byId('profile').hidden, true)
+    assert.equal(byId('switch-account').hidden, true)
+    assert.equal(byId('sign-in').hidden, false)
+    assert.equal(byId('notice').textContent, '')
+    await byId('sign-in').onclick()
+    assert.deepEqual(calls, ['autoLogin', 'login'])
+  }
+})
+
+test('a late return check cannot displace a new action, session or sign-out', async () => {
+  for (const action of ['login', 'other', 'sign-out', 'destroy']) {
+    const { byId, clients, replies, events, calls } = createPage()
+    const pending = Promise.withResolvers()
+    replies.autoLogin = { authenticated: false, error: 'cancelled' }
+    replies.session = pending.promise
+    await settle()
+    if (action === 'login') {
+      byId('sign-in').onclick()
+      assert.deepEqual(calls, ['autoLogin', 'login'])
+    }
+    if (action === 'other') clients[0].onSuccess(other.user)
+    if (action === 'sign-out') clients[0].onSignedOut()
+    if (action === 'destroy') events.get('pagehide')({ persisted: false })
+    pending.resolve(local)
+    await settle()
+    assert.equal(byId('user-id').textContent, action === 'other' ? '#9' : '—')
+    assert.equal(byId('profile').hidden, action !== 'other')
   }
 })
 
@@ -162,6 +228,99 @@ test('one click during an unfinished silent check reaches the SDK immediately', 
   await settle()
   assert.equal(byId('user-id').textContent, '#7')
   assert.equal(byId('notice').textContent, '')
+})
+
+test('only a confirmed ordinary login reports unconfirmed App sign-in without losing Folio', async () => {
+  const { byId, clients, replies, calls } = createPage()
+  await settle()
+  const pending = Promise.withResolvers()
+  replies.login = pending.promise
+  const result = byId('sign-in').onclick()
+  clients[0].onSuccess(local.user)
+  clients[0].onError({
+    code: 'request_failed',
+    message: 'untrusted or localized text',
+    requestId: 'safe-ref-582',
+  })
+  pending.resolve({ authenticated: true, user: local.user })
+  await result
+  const message = byId('notice').textContent
+  assert.match(message, /signed in to Folio/)
+  assert.match(message, /App sign-in could not be confirmed/)
+  assert.match(message, /sign in there if needed/)
+  assert.match(message, /safe-ref-582/)
+  assert.doesNotMatch(message, /unavailable|untrusted|localized/)
+  assert.equal(byId('profile').hidden, false)
+  assert.equal(byId('user-id').textContent, '#7')
+  assert.equal(byId('switch-account').hidden, false)
+  assert.equal(byId('leave').hidden, false)
+  assert.deepEqual(calls, ['autoLogin', 'login'])
+  clients[0].onSignedOut()
+  assert.equal(byId('notice').textContent, '')
+})
+
+test('ordinary failure, restored sessions and switch failures do not imply an App handoff', async () => {
+  const { byId, clients, replies } = createPage()
+  await settle()
+  const error = {
+    code: 'request_failed',
+    message: 'Signed in to this site. App sign-in could not be confirmed. Try signing in again.',
+  }
+  const login = Promise.withResolvers()
+  replies.login = login.promise
+  const attempt = byId('sign-in').onclick()
+  clients[0].onError(error)
+  assert.match(byId('notice').textContent, /Sign-in is unavailable/)
+  assert.equal(byId('profile').hidden, true)
+  // Another tab can sign in before the failed local operation's Promise settles.
+  clients[0].onSuccess(local.user)
+  clients[0].onError(error)
+  assert.doesNotMatch(byId('notice').textContent, /App sign-in|unavailable/)
+  login.resolve(guest)
+  await attempt
+  replies.session = local
+  const switching = Promise.withResolvers()
+  replies.switchResult = switching.promise
+  const result = byId('switch-account').onclick()
+  clients[0].onError(error)
+  switching.resolve({ authenticated: false, error: 'request_failed' })
+  await result
+  assert.match(byId('notice').textContent, /Could not switch accounts/)
+  assert.doesNotMatch(byId('notice').textContent, /App sign-in|unavailable/)
+  assert.equal(byId('user-id').textContent, '#7')
+})
+
+test('a settled login cannot claim another tab’s success after cancellation', async () => {
+  const { byId, clients, replies } = createPage()
+  await settle()
+  const pending = Promise.withResolvers()
+  replies.login = pending.promise
+  const result = byId('sign-in').onclick()
+  pending.resolve({ authenticated: false, error: 'cancelled' })
+  await result
+  clients[0].onSuccess(other.user)
+  clients[0].onError({ code: 'request_failed' })
+  assert.doesNotMatch(byId('notice').textContent, /App sign-in|unavailable/)
+  assert.equal(byId('user-id').textContent, '#9')
+})
+
+test('a newer same-browser tab update supersedes a pending App confirmation', async () => {
+  for (const next of [other, guest]) {
+    const { byId, clients, replies } = createPage()
+    await settle()
+    const pending = Promise.withResolvers()
+    replies.login = pending.promise
+    const result = byId('sign-in').onclick()
+    clients[0].onSuccess(local.user)
+    if (next.authenticated) clients[0].onSuccess(next.user)
+    else clients[0].onSignedOut()
+    clients[0].onError({ code: 'request_failed' })
+    pending.resolve(local)
+    await result
+    assert.equal(byId('notice').textContent, '')
+    assert.equal(byId('profile').hidden, !next.authenticated)
+    assert.equal(byId('user-id').textContent, next.authenticated ? '#9' : '—')
+  }
 })
 
 test('switching keeps A visible, blocks conflicting actions and accepts only SDK session updates', async () => {
@@ -258,7 +417,7 @@ test('the SDK receives real buttons synchronously and owns waiting, cancellation
   assert.equal(byId('user-id').textContent, '#7')
   assert.deepEqual(
     requests.map((r) => r.url),
-    ['/example/config', '/auth/joy/session'],
+    ['/example/config', '/auth/joy/session', '/auth/joy/session'],
   )
   assert.deepEqual(logoutArgs, [])
 })

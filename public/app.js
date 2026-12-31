@@ -41,12 +41,20 @@ function getLoginTheme(mark) {
   }
 }
 
-function showFailure(problem) {
-  const message = 'Sign-in is unavailable. Please try again.'
+function showFailure(problem, message = 'Sign-in is unavailable. Please try again.') {
   const reference = problem?.requestId
   notice.textContent =
     message +
     (typeof reference === 'string' && /^[\w-]{8,96}$/.test(reference) ? ' Reference ' + reference : '')
+}
+
+function reportLoginError(error) {
+  const code = error?.code ?? error?.error
+  if (['cancelled', 'login_required', 'consent_required'].includes(code)) return
+  if (isSwitching) return showFailure(error, 'Could not switch accounts. Please try again.')
+  if (isSignedIn)
+    return showFailure(error, 'Your journal is open. The last request could not be completed.')
+  showFailure(error)
 }
 
 async function getJson(url) {
@@ -120,6 +128,8 @@ async function initialize(initialSession = null) {
   const { clientId, issuer, webOrigin } = config
   const [api, mark] = await Promise.all([loadScript(webOrigin), logo])
   if (isDestroyed) return
+  const startedAt = revision
+  let activeLogin
   sdk = api.init({
     clientId,
     issuer,
@@ -135,28 +145,65 @@ async function initialize(initialSession = null) {
     loginTimeoutMs: 300000,
     onSuccess(user) {
       if (isDestroyed) return
+      const isLoginSuccess = activeLogin?.startedAt === revision && !isSwitching && !isSigningOut
       notice.textContent = ''
       applySession({ authenticated: true, user })
+      if (isLoginSuccess) activeLogin.confirmedAt = revision
     },
     onSignedOut() {
+      if (isDestroyed) return
+      notice.textContent = ''
       applySession({ authenticated: false })
     },
     onError(error) {
-      if (
-        !isDestroyed &&
-        !isSigningOut &&
-        !['cancelled', 'login_required', 'consent_required'].includes(error.code)
-      )
-        showFailure(error)
+      if (isDestroyed || isSigningOut) return
+      const login = activeLogin
+      activeLogin = undefined
+      if (!isSwitching && login && revision !== login.startedAt) {
+        // A later tab update or sign-out supersedes this login's App handoff.
+        if (login.confirmedAt !== revision) return
+        if (error?.code === 'request_failed') {
+          showFailure(
+            error,
+            'You’re signed in to Folio. App sign-in could not be confirmed. Check your account in the Joy app and sign in there if needed.',
+          )
+          return
+        }
+      }
+      reportLoginError(error)
     },
   })
   // The SDK owns the login trigger, including clicks during the initial silent check.
   loginButton.onclick = () => {
-    if (!isDestroyed && !isSignedIn && !isSigningOut && !isSwitching) return sdk.login(loginButton)
+    if (isDestroyed || isSignedIn || isSigningOut || isSwitching) return
+    const login = { startedAt: ++revision }
+    activeLogin = login
+    notice.textContent = ''
+    const finish = () => {
+      if (activeLogin === login) activeLogin = undefined
+    }
+    try {
+      const result = sdk.login(loginButton)
+      if (typeof result?.then === 'function') result.then(finish, finish)
+      else finish()
+      return result
+    } catch (error) {
+      finish()
+      reportLoginError(error)
+    }
   }
   switchButton.onclick = switchAccount
   leave.onclick = signOut
-  await sdk.autoLogin()
+  // A full-page switch return has no original click handler left to reconcile it.
+  // Only the site session can tell us whether the previous account is still active.
+  try {
+    const result = await sdk.autoLogin()
+    if (result?.authenticated === true) return
+    if (revision === startedAt && result?.error && !notice.textContent) reportLoginError(result)
+  } catch (error) {
+    if (revision === startedAt && !notice.textContent) reportLoginError(error)
+  }
+  if (revision === startedAt && !isSignedIn) await refreshSession(startedAt)
 }
 
 async function refreshSession(startedAt) {
@@ -176,7 +223,7 @@ async function switchAccount() {
     if (revision === startedAt && result?.authenticated !== true) await refreshSession(startedAt)
   } catch (error) {
     if (revision === startedAt) {
-      showFailure(error)
+      reportLoginError(error)
       await refreshSession(startedAt)
     }
   } finally {

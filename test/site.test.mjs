@@ -9,6 +9,10 @@ import { digest, randomId } from '../dist/modules/auth/types.js'
 
 const origin = 'https://folio.example.com'
 const endpoint = 'https://identity.example.test'
+const uat = {
+  JOY_ISSUER: 'https://joy-browser-api-uat.zhiqingresearch.com',
+  JOY_WEB_ORIGIN: 'https://joy-browser-uat.zhiqingresearch.com',
+}
 const env = {
   APP_ORIGIN: origin,
   JOY_CLIENT_ID: 'folio_local',
@@ -22,8 +26,9 @@ const keys = await generateKeyPair('RS256')
 const jwk = await exportJWK(keys.publicKey)
 const auth = 'Basic ' + Buffer.from(env.JOY_CLIENT_ID + ':' + env.JOY_CLIENT_SECRET).toString('base64')
 
-async function fixture(t, overrides = {}) {
+async function fixture(t, overrides = {}, registration = {}) {
   const cfg = new Settings({ ...env, ...overrides })
+  const endpoint = cfg.joy.issuer
   const origin = cfg.origin
   const host = new URL(origin).host
   cfg.database = ':memory:'
@@ -72,11 +77,12 @@ async function fixture(t, overrides = {}) {
               issuer: endpoint,
               client_id: env.JOY_CLIENT_ID,
               origin,
-              web_origin: env.JOY_WEB_ORIGIN,
+              web_origin: cfg.joy.webOrigin,
               redirect_uri: cfg.callback,
               profile_fields: idp.fields,
               social_fields: idp.socialFields,
               requestId: 'mock-reference-123',
+              ...registration,
             },
             { status: idp.checkStatus ?? 200 },
           )
@@ -249,18 +255,168 @@ test('SSO home, hidden guest flow, no secret in the browser, origin and CSRF enf
   assert.equal((await send('/login/joy?sdk=1&silent=0')).status, 400)
 })
 
+function siteConfig(site) {
+  return { APP_ORIGIN: site, JOY_REDIRECT_URI: site + '/auth/joy/callback' }
+}
+
+test('only paired UAT endpoints allow canonical test origins beyond HTTPS domains', () => {
+  for (const site of [
+    'http://192.168.1.20:3030',
+    'http://203.0.113.8:8090',
+    'https://203.0.113.8',
+    'https://10.0.0.2:3031',
+    'http://folio.test',
+    'http://journal.uat.example.com:8080',
+  ]) {
+    const config = { ...env, ...siteConfig(site) }
+    assert.equal(new Settings({ ...config, ...uat }).origin, site)
+    for (const provider of [
+      {},
+      { JOY_ISSUER: uat.JOY_ISSUER },
+      { JOY_WEB_ORIGIN: uat.JOY_WEB_ORIGIN },
+      { ...uat, NODE_ENV: 'production' },
+      { ...uat, APP_MODE: 'dev' },
+    ]) {
+      assert.throws(() => new Settings({ ...config, ...provider }))
+    }
+  }
+  for (const site of [
+    'http://localhost:3030',
+    'http://localhost:80',
+    'https://localhost:443',
+    'https://folio.test:8443',
+  ]) {
+    assert.equal(new Settings({ ...env, ...siteConfig(site) }).isUatSite, false)
+  }
+})
+
+test('registered single-label HTTPS hosts retain normal Web login, including on UAT', async (t) => {
+  for (const provider of [{}, uat]) {
+    const site = provider === uat ? 'https://internal:8443' : 'https://internal'
+    await t.test(site, async (child) => {
+      const options = { ...provider, ...siteConfig(site) }
+      assert.equal(new Settings({ ...env, ...options }).isUatSite, false)
+      assert.throws(() => new Settings({ ...env, ...provider, ...siteConfig('http://internal:8080') }))
+      const { initial, signIn, session, idp } = await fixture(child, options)
+      assert.equal(initial.status, 200)
+      assert.match(initial.headers['set-cookie'][0], /Secure/)
+      assert.equal(idp.providerCalls.length, 0)
+      assert.deepEqual((await signIn()).data, { authenticated: true })
+      assert.equal((await session()).authenticated, true)
+    })
+  }
+})
+
+test('noncanonical and ambiguous test origins are refused before discovery', () => {
+  for (const site of [
+    'http://0.0.0.0:3030',
+    'http://127.0.0.1:3030',
+    'https://127.0.0.2',
+    'http://169.254.2.4:3030',
+    'https://169.254.1.2',
+    'http://[::1]:3030',
+    'https://[2001:db8::1]',
+    'http://192.168.1.20',
+    'http://203.0.113.9:80',
+    'https://203.0.113.8:443',
+    'http://192.168.001.1:3030',
+    'http://0x7f000001:3030',
+    'http://127.1:3030',
+    'http://3232235777:3030',
+    'http://folio.test:0',
+    'http://folio.test:80',
+    'http://folio.test:08080',
+    'http://folio.test:65536',
+    'http://single',
+    'http://a.localhost',
+    'http://a..test',
+    'http://a.test.',
+    'http://foo_bar.test',
+    'http://*.test',
+    'http://-bad.test',
+    'http://bad-.test',
+    'http://Folio.test',
+    'http://name:pass@folio.test',
+    'http://folio.test/',
+    'http://folio.test?query',
+    'http://folio.test#hash',
+    'http://folio.test/path',
+    'https://*.example.com',
+    'https://192.168.1.1:0',
+    'ftp://folio.test',
+    'http://224.0.0.1:8080',
+  ])
+    assert.throws(() => new Settings({ ...env, ...uat, ...siteConfig(site) }), site)
+})
+
+test('UAT rejects mismatched registered origins, callbacks and clients before SDK initialization', async (t) => {
+  const site = 'http://203.0.113.10:8080'
+  const different = 'http://203.0.113.10:8081'
+  for (const mismatch of [
+    { origin: different },
+    { redirect_uri: different + '/auth/joy/callback' },
+    { client_id: 'other' },
+  ]) {
+    await t.test(Object.keys(mismatch)[0], async (child) => {
+      const { initial, send, db } = await fixture(child, { ...uat, ...siteConfig(site) }, mismatch)
+      assert.equal(initial.status, 503)
+      assert.equal(initial.headers['set-cookie'], undefined)
+      assert.equal(initial.data.enabled, undefined)
+      assert.equal(db.prepare('SELECT count(*) n FROM browsers').get().n, 0)
+      assert.equal((await send('/login/joy?sdk=1')).data.authorizationUrl, undefined)
+    })
+  }
+})
+
+test('cookies and requests on the same UAT host remain scoped to the registered port', async (t) => {
+  for (const site of [
+    'http://203.0.113.8:3030',
+    'https://203.0.113.8:3030',
+    'http://demo.example.test:3030',
+  ]) {
+    await t.test(site, async (child) => {
+      const options = { ...uat, ...siteConfig(site) }
+      const { send, signIn, session, cookies, db, initial, idp } = await fixture(child, options)
+      const other = site.replace(':3030', ':3031')
+      assert.equal(initial.status, 200)
+      assert.equal(initial.headers['set-cookie'][0].includes('Secure'), site.startsWith('https:'))
+      assert.equal((await send('/auth/joy/session', 'GET', { host: new URL(other).host })).status, 403)
+      assert.equal((await send('/login/joy?sdk=1', 'GET', { origin: other })).status, 403)
+      assert.equal((await signIn()).data.authenticated, true)
+      assert.equal((await session()).authenticated, true)
+      assert.equal(idp.providerCalls.filter((path) => path === '/api/auth/sso/check').length, 1)
+      const token = cookies.values().next().value
+      const getBrowser = db.prepare('SELECT key FROM browsers WHERE key=?')
+      assert.ok(getBrowser.get(digest(site + '\0' + token)))
+      assert.equal(getBrowser.get(digest(other + '\0' + token)), undefined)
+      assert.equal((await send('/logout', 'POST', { origin: other })).status, 403)
+    })
+  }
+})
+
+test('a UAT registration outage stops authorization but still allows local logout', async (t) => {
+  const { signIn, idp, send, logout, session } = await fixture(t, {
+    ...uat,
+    ...siteConfig('http://203.0.113.8:3030'),
+  })
+  await signIn()
+  const later = Date.now() + 301000
+  t.mock.method(Date, 'now', () => later)
+  idp.checkStatus = 503
+  assert.equal((await send('/auth/joy/session')).status, 503)
+  assert.equal((await send('/login/joy?sdk=1')).data.authorizationUrl, undefined)
+  const calls = idp.providerCalls.length
+  assert.equal((await logout()).status, 204)
+  assert.deepEqual(await session(), { authenticated: false })
+  assert.equal(idp.providerCalls.length, calls)
+})
+
 test('LAN sign-in uses the registered IP, port and callback and keeps its own session', async (t) => {
   const lan = 'http://192.168.1.20:3030'
-  const options = { APP_ORIGIN: lan, JOY_REDIRECT_URI: lan + '/auth/joy/callback' }
+  const options = { ...uat, ...siteConfig(lan) }
   assert.equal(new Settings({ ...env, ...options }).lanAddress, '192.168.1.20')
   assert.throws(() => new Settings({ ...env, ...options, PORT: '3031' }))
   assert.throws(() => new Settings({ ...env, ...options, JOY_ISSUER: lan }))
-  for (const invalid of ['http://0.0.0.0:3030', 'http://203.0.113.8:3030', 'http://192.168.1.20']) {
-    assert.throws(
-      () =>
-        new Settings({ ...env, APP_ORIGIN: invalid, JOY_REDIRECT_URI: invalid + '/auth/joy/callback' }),
-    )
-  }
   const { initial, send, cookies, db, signIn, session, logout, switchAccount, idp } = await fixture(
     t,
     options,
@@ -987,6 +1143,59 @@ test('old timestamps, repeated IDs and invalid clocks allow only explicit sign-i
   assert.equal((await signIn()).data.authenticated, true)
 })
 
+test('a verified new identity waits for the first click without clearing the sign-out marker', async (t) => {
+  const { logout, idp, cookies, send, start, signIn, session, db } = await fixture(t)
+  const earlier = Date.now() - 1000
+  const clock = t.mock.method(Date, 'now', () => earlier)
+  await logout()
+  clock.mock.restore()
+  const marker = [...cookies.keys()].find((name) => name.endsWith('-logout'))
+  assert.ok(marker)
+  const before = new Map(cookies)
+  const browser = db.prepare('SELECT * FROM browsers').get()
+  idp.at = Date.now()
+  const callback = await start(true)
+  const result = await send(callback)
+  assert.equal(result.status, 200)
+  assert.deepEqual(result.data, { authenticated: false })
+  assert.equal(result.headers['x-request-id'], undefined)
+  assert.equal(result.headers['set-cookie'], undefined)
+  assert.deepEqual(cookies, before)
+  assert.deepEqual(db.prepare('SELECT * FROM browsers').get(), browser)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
+  assert.equal(db.prepare('SELECT count(*) n FROM joy_identities').get().n, 0)
+  assert.deepEqual(await session(), { authenticated: false })
+  assert.equal((await send(callback)).data.error, 'SIGN_IN_FAILED')
+  assert.equal(idp.tokenCalls, 1)
+  assert.deepEqual((await signIn()).data, { authenticated: true })
+  assert.equal(idp.tokenCalls, 2)
+  assert.equal(cookies.has(marker), false)
+  assert.equal((await session()).user.email, idp.email)
+  assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 1)
+})
+
+test('unbound identities do not hide validation failures or email conflicts during silent login', async (t) => {
+  const { signIn, idp, db, session } = await fixture(t)
+  for (const invalid of [
+    { claims: { nonce: 'mismatch' } },
+    { profileSub: 'wrong' },
+    { isActive: false },
+    { loginId: undefined },
+    { token: { access_token: '' } },
+  ]) {
+    const saved = { ...idp }
+    Object.assign(idp, invalid)
+    const response = await signIn(true)
+    assert.equal(response.data.error, 'SIGN_IN_FAILED')
+    assert.ok(response.data.requestId)
+    for (const key of Object.keys(invalid)) idp[key] = saved[key]
+  }
+  db.prepare('INSERT INTO users VALUES (42,?,7,1)').run(idp.email)
+  assert.equal((await signIn(true)).data.error, 'SIGN_IN_FAILED')
+  assert.equal(db.prepare('SELECT count(*) n FROM joy_identities').get().n, 0)
+  assert.deepEqual(await session(), { authenticated: false })
+})
+
 test('first silent visit never registers; an explicit email-less login enables future silent visits', async (t) => {
   const { signIn, db, idp, visitor, session, send, config } = await fixture(t)
   idp.email = undefined
@@ -995,7 +1204,7 @@ test('first silent visit never registers; an explicit email-less login enables f
     email: 'other@example.test',
     provider_user_id: '12345678909876543210',
   }
-  assert.equal((await signIn(true)).data.authenticated, false)
+  assert.deepEqual((await signIn(true)).data, { authenticated: false })
   assert.equal(db.prepare('SELECT count(*) n FROM users').get().n, 0)
   assert.equal(db.prepare('SELECT count(*) n FROM joy_identities').get().n, 0)
   assert.equal((await signIn()).data.authenticated, true)

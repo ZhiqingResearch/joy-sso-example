@@ -87,8 +87,8 @@ export class StoreService implements OnModuleDestroy {
   }
 
   browserKey(token: string) {
-    // LAN sessions share the account database but belong to their registered origin.
-    return digest(this.settings.lanAddress ? this.settings.origin + '\0' + token : token)
+    // Cookies on one host can travel across ports. Bind test sessions to the exact site.
+    return digest(this.settings.isUatSite ? this.settings.origin + '\0' + token : token)
   }
 
   readBrowser(key: string): BrowserState | undefined {
@@ -249,7 +249,6 @@ export class StoreService implements OnModuleDestroy {
       .prepare('SELECT account FROM joy_identities WHERE app=? AND iss=? AND sub=?')
       .get(clientId, issuer, subject)
     if (linked) return Number(linked.account)
-    if (mustReuse) throw new LoginError('MANUAL_REQUIRED')
     // All legacy profiles are self-asserted guests. Email can block, never grant ownership.
     if (
       email &&
@@ -263,6 +262,7 @@ export class StoreService implements OnModuleDestroy {
         .get(email, email)
     )
       throw new LoginError('RECOVERY_REQUIRED')
+    if (mustReuse) return null
     const account = Number(
       this.db.prepare('INSERT INTO users(email,eligible) VALUES(?,0)').run(email ?? null).lastInsertRowid,
     )
